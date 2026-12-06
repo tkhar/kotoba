@@ -126,10 +126,11 @@ export const TodayView: React.FC<TodayViewProps> = ({
           <div className="min-w-0">
             <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-700 block">
               Checkpoint {roadmapSummary.currentCheckpointIndex + 1}/
-              {roadmapSummary.checkpoints.length} · {roadmapSummary.overallN4Percent}% to N4
+              {roadmapSummary.checkpoints.length} · {roadmapSummary.targetPercent}% to{' '}
+              {roadmapSummary.targetJlpt}
             </span>
             <span className="font-semibold text-stone-800 truncate block">
-              {currentCheckpoint?.title ?? 'JLPT N4 Ready'}
+              {currentCheckpoint?.title ?? 'JLPT N1 Summit'}
             </span>
           </div>
           <span className="text-xs font-semibold text-indigo-700 shrink-0 flex items-center gap-0.5">
@@ -140,7 +141,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
         <div className="h-2 bg-stone-100 rounded-full overflow-hidden">
           <div
             className="h-full bg-gradient-to-r from-indigo-600 to-emerald-600 rounded-full transition-all duration-500"
-            style={{ width: `${roadmapSummary.overallN4Percent}%` }}
+            style={{ width: `${roadmapSummary.targetPercent}%` }}
           />
         </div>
       </button>

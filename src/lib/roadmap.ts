@@ -1,4 +1,4 @@
-import type { AppDatabaseState } from '../types';
+import type { AppDatabaseState, JLPTLevel } from '../types';
 
 export type RoadmapActionTarget =
   | 'words-srs'
@@ -18,6 +18,7 @@ export interface RoadmapRequirement {
 
 export interface RoadmapCheckpoint {
   id: string;
+  jlpt: JLPTLevel;
   order: number;
   title: string;
   subtitle: string;
@@ -33,9 +34,13 @@ export interface RoadmapCheckpoint {
 
 export interface RoadmapSummary {
   checkpoints: RoadmapCheckpoint[];
+  allCheckpoints: RoadmapCheckpoint[];
   currentCheckpointIndex: number;
   completedCount: number;
+  targetJlpt: JLPTLevel;
+  targetPercent: number;
   overallN4Percent: number;
+  unlockedLevels: JLPTLevel[];
   stats: {
     knownWords: number;
     knownKanji: number;
@@ -45,6 +50,19 @@ export interface RoadmapSummary {
     totalGrammar: number;
     strokePracticedKanji: number;
   };
+}
+
+interface RawCheckpointSpec {
+  id: string;
+  jlpt: JLPTLevel;
+  title: string;
+  subtitle: string;
+  badge: string;
+  requirements: RoadmapRequirement[];
+  remainingWordsPreview: string[];
+  remainingKanjiPreview: string[];
+  actionTarget: RoadmapActionTarget;
+  actionLabel: string;
 }
 
 function makeRequirement(
@@ -68,6 +86,274 @@ function calcPercent(reqs: RoadmapRequirement[]): number {
   return Math.round((sum / reqs.length) * 100);
 }
 
+function knownCount<T extends { status: string }>(items: T[]): number {
+  return items.filter((i) => i.status === 'known').length;
+}
+
+const HIGHER_LEVEL_BLUEPRINTS: Record<
+  'N3' | 'N2' | 'N1',
+  {
+    foundations: { words: number; kanji: number; grammar: number; title: string; subtitle: string };
+    discourse: { words: number; kanji: number; writings: number; title: string; subtitle: string };
+    kanjiFluency: {
+      words: number;
+      kanji: number;
+      strokes: number;
+      names?: number;
+      title: string;
+      subtitle: string;
+    };
+    summit: { words: number; kanji: number; grammar: number; title: string; subtitle: string };
+  }
+> = {
+  N3: {
+    foundations: {
+      words: 15,
+      kanji: 12,
+      grammar: 2,
+      title: 'N3 Foundations',
+      subtitle: 'Bridge conversational Japanese into intermediate reading',
+    },
+    discourse: {
+      words: 35,
+      kanji: 25,
+      writings: 3,
+      title: 'Reading & Discourse',
+      subtitle: 'Follow everyday articles, opinions & longer dialogues',
+    },
+    kanjiFluency: {
+      words: 60,
+      kanji: 45,
+      strokes: 35,
+      names: 15,
+      title: 'Kanji & Real-World Names',
+      subtitle: 'Read stations, places & multi-kanji compounds confidently',
+    },
+    summit: {
+      words: 90,
+      kanji: 65,
+      grammar: 6,
+      title: 'JLPT N3 Ready',
+      subtitle: 'Solid intermediate comprehension across text & audio',
+    },
+  },
+  N2: {
+    foundations: {
+      words: 25,
+      kanji: 20,
+      grammar: 2,
+      title: 'N2 Core Foundations',
+      subtitle: 'News, workplace expressions & formal sentence connectors',
+    },
+    discourse: {
+      words: 55,
+      kanji: 40,
+      writings: 5,
+      title: 'Essays & Comprehension',
+      subtitle: 'Express nuance clearly in weekly writing & reading',
+    },
+    kanjiFluency: {
+      words: 90,
+      kanji: 70,
+      strokes: 60,
+      title: 'N2 Kanji Fluency',
+      subtitle: 'Write and recognize advanced compound kanji smoothly',
+    },
+    summit: {
+      words: 130,
+      kanji: 100,
+      grammar: 8,
+      title: 'JLPT N2 Ready',
+      subtitle: 'High-proficiency fluency across natural Japanese media',
+    },
+  },
+  N1: {
+    foundations: {
+      words: 30,
+      kanji: 25,
+      grammar: 2,
+      title: 'N1 Formal Foundations',
+      subtitle: 'Literary style, idioms & abstract expressions',
+    },
+    discourse: {
+      words: 70,
+      kanji: 55,
+      writings: 8,
+      title: 'Nuance & Long-Form Writing',
+      subtitle: 'Craft persuasive essays with subtle register control',
+    },
+    kanjiFluency: {
+      words: 120,
+      kanji: 95,
+      strokes: 100,
+      title: 'N1 Kanji Mastery',
+      subtitle: 'Near-native command of Joyo kanji & rare readings',
+    },
+    summit: {
+      words: 180,
+      kanji: 140,
+      grammar: 10,
+      title: 'JLPT N1 Summit',
+      subtitle: 'Full JLPT mastery from survival kana to advanced fluency',
+    },
+  },
+};
+
+function buildHigherLevelCheckpoints(
+  level: 'N3' | 'N2' | 'N1',
+  state: AppDatabaseState,
+  writingSubmissions: number,
+  strokePracticedKanji: number,
+  masteredNameDrills: number
+): RawCheckpointSpec[] {
+  const bp = HIGHER_LEVEL_BLUEPRINTS[level];
+  const lvlWords = state.words.filter((w) => w.jlpt === level);
+  const lvlKanji = state.kanji.filter((k) => k.jlpt === level);
+  const lvlGrammar = state.grammar.filter((g) => g.jlpt === level);
+
+  const wKnown = knownCount(lvlWords);
+  const kKnown = knownCount(lvlKanji);
+  const gDone = lvlGrammar.filter((g) => g.completed).length;
+
+  const remWords = lvlWords
+    .filter((w) => w.status !== 'known')
+    .slice(0, 4)
+    .map((w) => w.kanjiForm);
+  const remKanji = lvlKanji
+    .filter((k) => k.status !== 'known')
+    .slice(0, 6)
+    .map((k) => k.char);
+
+  const needsMoreContent = (targetW: number, targetK: number) =>
+    lvlWords.length < targetW || lvlKanji.length < targetK;
+
+  const stage3Reqs: RoadmapRequirement[] = [
+    makeRequirement(`${level} Words Known`, wKnown, bp.kanjiFluency.words),
+    makeRequirement(`${level} Kanji Known`, kKnown, bp.kanjiFluency.kanji),
+    makeRequirement('Total Kanji Written', strokePracticedKanji, bp.kanjiFluency.strokes),
+  ];
+  if (bp.kanjiFluency.names) {
+    stage3Reqs.push(
+      makeRequirement('Station & Name Drills', masteredNameDrills, bp.kanjiFluency.names)
+    );
+  }
+
+  return [
+    {
+      id: `cp_${level.toLowerCase()}_foundations`,
+      jlpt: level,
+      title: bp.foundations.title,
+      subtitle: bp.foundations.subtitle,
+      badge: `${level} · Stage 1`,
+      requirements: [
+        makeRequirement(`${level} Words Known`, wKnown, bp.foundations.words),
+        makeRequirement(`${level} Kanji Known`, kKnown, bp.foundations.kanji),
+        makeRequirement(`${level} Grammar`, gDone, bp.foundations.grammar),
+      ],
+      remainingWordsPreview: remWords,
+      remainingKanjiPreview: remKanji,
+      actionTarget: needsMoreContent(bp.foundations.words, bp.foundations.kanji)
+        ? 'ai-replenish'
+        : 'words-srs',
+      actionLabel: needsMoreContent(bp.foundations.words, bp.foundations.kanji)
+        ? `Replenish ${level} Pack with AI`
+        : `Study ${level} Words`,
+    },
+    {
+      id: `cp_${level.toLowerCase()}_discourse`,
+      jlpt: level,
+      title: bp.discourse.title,
+      subtitle: bp.discourse.subtitle,
+      badge: `${level} · Stage 2`,
+      requirements: [
+        makeRequirement(`${level} Words Known`, wKnown, bp.discourse.words),
+        makeRequirement(`${level} Kanji Known`, kKnown, bp.discourse.kanji),
+        makeRequirement('Weekly Writings', writingSubmissions, bp.discourse.writings),
+      ],
+      remainingWordsPreview: remWords,
+      remainingKanjiPreview: remKanji,
+      actionTarget: needsMoreContent(bp.discourse.words, bp.discourse.kanji)
+        ? 'ai-replenish'
+        : 'writing',
+      actionLabel: needsMoreContent(bp.discourse.words, bp.discourse.kanji)
+        ? `Replenish ${level} Pack with AI`
+        : 'Open Weekly Writing',
+    },
+    {
+      id: `cp_${level.toLowerCase()}_kanji`,
+      jlpt: level,
+      title: bp.kanjiFluency.title,
+      subtitle: bp.kanjiFluency.subtitle,
+      badge: `${level} · Stage 3`,
+      requirements: stage3Reqs,
+      remainingWordsPreview: remWords,
+      remainingKanjiPreview: remKanji,
+      actionTarget: needsMoreContent(bp.kanjiFluency.words, bp.kanjiFluency.kanji)
+        ? 'ai-replenish'
+        : 'kanji-write',
+      actionLabel: needsMoreContent(bp.kanjiFluency.words, bp.kanjiFluency.kanji)
+        ? `Replenish ${level} Pack with AI`
+        : 'Practice Kanji Strokes',
+    },
+    {
+      id: `cp_${level.toLowerCase()}_ready`,
+      jlpt: level,
+      title: bp.summit.title,
+      subtitle: bp.summit.subtitle,
+      badge: level === 'N1' ? 'N1 Summit' : `${level} Summit`,
+      requirements: [
+        makeRequirement(`${level} Words Known`, wKnown, bp.summit.words),
+        makeRequirement(`${level} Kanji Known`, kKnown, bp.summit.kanji),
+        makeRequirement(`${level} Grammar`, gDone, bp.summit.grammar),
+      ],
+      remainingWordsPreview: remWords,
+      remainingKanjiPreview: remKanji,
+      actionTarget: needsMoreContent(bp.summit.words, bp.summit.kanji)
+        ? 'ai-replenish'
+        : 'grammar',
+      actionLabel: needsMoreContent(bp.summit.words, bp.summit.kanji)
+        ? `Replenish ${level} Pack with AI`
+        : `Master ${level} Grammar`,
+    },
+  ];
+}
+
+function finalizeCheckpoints(specs: RawCheckpointSpec[]): {
+  checkpoints: RoadmapCheckpoint[];
+  currentCheckpointIndex: number;
+} {
+  let foundCurrent = false;
+  let currentCheckpointIndex = Math.max(0, specs.length - 1);
+
+  const checkpoints: RoadmapCheckpoint[] = specs.map((spec, idx) => {
+    const allDone =
+      spec.requirements.length > 0 && spec.requirements.every((r) => r.done);
+    let status: RoadmapCheckpoint['status'];
+    if (allDone) {
+      status = 'completed';
+    } else if (!foundCurrent) {
+      foundCurrent = true;
+      currentCheckpointIndex = idx;
+      status = 'current';
+    } else {
+      status = 'upcoming';
+    }
+
+    return {
+      ...spec,
+      order: idx + 1,
+      status,
+      percent: calcPercent(spec.requirements),
+    };
+  });
+
+  return { checkpoints, currentCheckpointIndex };
+}
+
+function isSpecDone(spec: RawCheckpointSpec): boolean {
+  return spec.requirements.length > 0 && spec.requirements.every((r) => r.done);
+}
+
 export function computeRoadmapCheckpoints(
   state: AppDatabaseState
 ): RoadmapSummary {
@@ -75,9 +361,6 @@ export function computeRoadmapCheckpoints(
     state.words.filter((w) => w.jlpt === 'N5' && w.tier === tier);
   const n5KanjiByTier = (tier: number) =>
     state.kanji.filter((k) => k.jlpt === 'N5' && k.tier === tier);
-
-  const knownCount = <T extends { status: string }>(items: T[]) =>
-    items.filter((i) => i.status === 'known').length;
 
   const t1Words = n5WordsByTier(1);
   const t1Kanji = n5KanjiByTier(1);
@@ -102,25 +385,21 @@ export function computeRoadmapCheckpoints(
     (n) => (n.correctCount ?? 0) >= 1
   ).length;
   const writingSubmissions = Object.values(state.weeklyWritings).filter(
-    (w) => Boolean(w.submittedAt || w.grade || (w.submissionText && w.submissionText.trim().length > 0))
+    (w) =>
+      Boolean(
+        w.submittedAt ||
+          w.grade ||
+          (w.submissionText && w.submissionText.trim().length > 0)
+      )
   ).length;
   const strokePracticedKanji = state.kanji.filter(
     (k) => (k.strokePracticedCount ?? 0) >= 1
   ).length;
 
-  const rawSpecs: Array<{
-    id: string;
-    title: string;
-    subtitle: string;
-    badge: string;
-    requirements: RoadmapRequirement[];
-    remainingWordsPreview: string[];
-    remainingKanjiPreview: string[];
-    actionTarget: RoadmapActionTarget;
-    actionLabel: string;
-  }> = [
+  const n5AndN4Specs: RawCheckpointSpec[] = [
     {
       id: 'cp_n5_tier1',
+      jlpt: 'N5',
       title: 'Survival Essentials',
       subtitle: 'Numbers, days of the week, pronouns & core nouns',
       badge: 'N5 · Stage 1',
@@ -135,6 +414,7 @@ export function computeRoadmapCheckpoints(
     },
     {
       id: 'cp_n5_tier2',
+      jlpt: 'N5',
       title: 'Everyday Life & Time',
       subtitle: 'Clock, school, family & basic spatial directions',
       badge: 'N5 · Stage 2',
@@ -149,6 +429,7 @@ export function computeRoadmapCheckpoints(
     },
     {
       id: 'cp_n5_tier3',
+      jlpt: 'N5',
       title: 'Actions & Transit',
       subtitle: 'Core N5 verbs, stations & real-world nameplates',
       badge: 'N5 · Stage 3',
@@ -164,6 +445,7 @@ export function computeRoadmapCheckpoints(
     },
     {
       id: 'cp_n5_complete',
+      jlpt: 'N5',
       title: 'N5 Core Grammar & Mastery',
       subtitle: 'Finish N5 places, weather & essential grammar rules',
       badge: 'N5 Complete',
@@ -179,6 +461,7 @@ export function computeRoadmapCheckpoints(
     },
     {
       id: 'cp_n4_bridge',
+      jlpt: 'N4',
       title: 'N4 Bridge: Towns & Stations',
       subtitle: 'Step into N4 colors, cities, Tokyo stations & surnames',
       badge: 'N5 → N4',
@@ -194,6 +477,7 @@ export function computeRoadmapCheckpoints(
     },
     {
       id: 'cp_n4_grammar',
+      jlpt: 'N4',
       title: 'N4 Grammar & Weekly Writing',
       subtitle: 'Express capability, advice & write natural paragraphs',
       badge: 'N4 · Stage 2',
@@ -208,6 +492,7 @@ export function computeRoadmapCheckpoints(
     },
     {
       id: 'cp_n4_builder',
+      jlpt: 'N4',
       title: 'N4 Expansion & Kanji Writing',
       subtitle: 'Grow AI-supplied N4 vocabulary & practice stroke order',
       badge: 'N4 · Stage 3',
@@ -223,6 +508,7 @@ export function computeRoadmapCheckpoints(
     },
     {
       id: 'cp_n4_ready',
+      jlpt: 'N4',
       title: 'JLPT N4 Ready',
       subtitle: '80%+ mastery across an expanded N4 word & kanji bank',
       badge: 'N4 Summit',
@@ -241,41 +527,117 @@ export function computeRoadmapCheckpoints(
     },
   ];
 
-  let foundCurrent = false;
-  let currentCheckpointIndex = rawSpecs.length - 1;
+  const n3Specs = buildHigherLevelCheckpoints(
+    'N3',
+    state,
+    writingSubmissions,
+    strokePracticedKanji,
+    masteredNameDrills
+  );
+  const n2Specs = buildHigherLevelCheckpoints(
+    'N2',
+    state,
+    writingSubmissions,
+    strokePracticedKanji,
+    masteredNameDrills
+  );
+  const n1Specs = buildHigherLevelCheckpoints(
+    'N1',
+    state,
+    writingSubmissions,
+    strokePracticedKanji,
+    masteredNameDrills
+  );
 
-  const checkpoints: RoadmapCheckpoint[] = rawSpecs.map((spec, idx) => {
-    const allDone =
-      spec.requirements.length > 0 && spec.requirements.every((r) => r.done);
-    let status: RoadmapCheckpoint['status'];
-    if (allDone) {
-      status = 'completed';
-    } else if (!foundCurrent) {
-      foundCurrent = true;
-      currentCheckpointIndex = idx;
-      status = 'current';
-    } else {
-      status = 'upcoming';
-    }
+  const hasLevelItems = (lvl: JLPTLevel) =>
+    state.words.some((w) => w.jlpt === lvl) ||
+    state.kanji.some((k) => k.jlpt === lvl) ||
+    state.grammar.some((g) => g.jlpt === lvl);
 
-    return {
-      ...spec,
-      order: idx + 1,
-      status,
-      percent: calcPercent(spec.requirements),
-    };
-  });
+  const n4BridgeDone = isSpecDone(n5AndN4Specs[4]);
+  const n4ReadyDone = isSpecDone(n5AndN4Specs[7]);
+  const n3ReadyDone = isSpecDone(n3Specs[3]);
+
+  const n3Unlocked =
+    n4BridgeDone ||
+    state.activeJlpt === 'N3' ||
+    state.activeJlpt === 'N2' ||
+    state.activeJlpt === 'N1' ||
+    hasLevelItems('N3');
+  const n2Unlocked =
+    n4ReadyDone ||
+    state.activeJlpt === 'N2' ||
+    state.activeJlpt === 'N1' ||
+    hasLevelItems('N2');
+  const n1Unlocked =
+    n3ReadyDone || state.activeJlpt === 'N1' || hasLevelItems('N1');
+
+  const unlockedLevels: JLPTLevel[] = ['N5', 'N4'];
+  const activeSpecs: RawCheckpointSpec[] = [...n5AndN4Specs];
+
+  if (n3Unlocked) {
+    unlockedLevels.push('N3');
+    activeSpecs.push(...n3Specs);
+  }
+  if (n2Unlocked) {
+    unlockedLevels.push('N2');
+    activeSpecs.push(...n2Specs);
+  }
+  if (n1Unlocked) {
+    unlockedLevels.push('N1');
+    activeSpecs.push(...n1Specs);
+  }
+
+  const allSpecs = [...n5AndN4Specs, ...n3Specs, ...n2Specs, ...n1Specs];
+  const { checkpoints, currentCheckpointIndex } = finalizeCheckpoints(activeSpecs);
+  const { checkpoints: allCheckpoints } = finalizeCheckpoints(allSpecs);
+
+  const n5N4Checkpoints = allCheckpoints.filter(
+    (c) => c.jlpt === 'N5' || c.jlpt === 'N4'
+  );
+  const overallN4Percent = Math.round(
+    n5N4Checkpoints.reduce((acc, c) => acc + c.percent, 0) /
+      Math.max(1, n5N4Checkpoints.length)
+  );
+
+  const n3Checkpoints = allCheckpoints.filter((c) => c.jlpt === 'N3');
+  const n2Checkpoints = allCheckpoints.filter((c) => c.jlpt === 'N2');
+  const n1Checkpoints = allCheckpoints.filter((c) => c.jlpt === 'N1');
+
+  let targetJlpt: JLPTLevel = 'N4';
+  let targetPercent = overallN4Percent;
+
+  if (n5N4Checkpoints.some((c) => c.status !== 'completed')) {
+    targetJlpt = 'N4';
+    targetPercent = overallN4Percent;
+  } else if (n3Checkpoints.some((c) => c.status !== 'completed')) {
+    targetJlpt = 'N3';
+    targetPercent = Math.round(
+      n3Checkpoints.reduce((acc, c) => acc + c.percent, 0) / n3Checkpoints.length
+    );
+  } else if (n2Checkpoints.some((c) => c.status !== 'completed')) {
+    targetJlpt = 'N2';
+    targetPercent = Math.round(
+      n2Checkpoints.reduce((acc, c) => acc + c.percent, 0) / n2Checkpoints.length
+    );
+  } else {
+    targetJlpt = 'N1';
+    targetPercent = Math.round(
+      n1Checkpoints.reduce((acc, c) => acc + c.percent, 0) / n1Checkpoints.length
+    );
+  }
 
   const completedCount = checkpoints.filter((c) => c.status === 'completed').length;
-  const overallN4Percent = Math.round(
-    checkpoints.reduce((acc, c) => acc + c.percent, 0) / checkpoints.length
-  );
 
   return {
     checkpoints,
+    allCheckpoints,
     currentCheckpointIndex,
     completedCount,
+    targetJlpt,
+    targetPercent,
     overallN4Percent,
+    unlockedLevels,
     stats: {
       knownWords: knownCount(state.words),
       knownKanji: knownCount(state.kanji),

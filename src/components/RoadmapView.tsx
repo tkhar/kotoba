@@ -30,9 +30,15 @@ export const RoadmapView: React.FC<RoadmapViewProps> = ({
   onNavigateAction,
 }) => {
   const currentCp = summary.checkpoints[summary.currentCheckpointIndex];
+  const [filterLevel, setFilterLevel] = useState<'active' | JLPTLevel>('active');
   const [expandedId, setExpandedId] = useState<string>(
     currentCp?.id ?? summary.checkpoints[0]?.id ?? ''
   );
+
+  const visibleCheckpoints =
+    filterLevel === 'active'
+      ? summary.checkpoints
+      : summary.allCheckpoints.filter((cp) => cp.jlpt === filterLevel);
 
   const toggleExpand = (cp: RoadmapCheckpoint) => {
     setExpandedId((prev) => (prev === cp.id ? '' : cp.id));
@@ -45,7 +51,7 @@ export const RoadmapView: React.FC<RoadmapViewProps> = ({
         <div>
           <h1 className="text-xl font-bold text-stone-900">JLPT Roadmap</h1>
           <p className="text-xs text-stone-500">
-            Checkpoints from N5 basics to JLPT N4 ready
+            Dynamic checkpoints from N5 toward JLPT {summary.targetJlpt}
           </p>
         </div>
         <span className="px-2.5 py-1 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-800 text-xs font-bold">
@@ -62,7 +68,7 @@ export const RoadmapView: React.FC<RoadmapViewProps> = ({
               {summary.checkpoints.length}
             </span>
             <h2 className="text-lg font-bold text-stone-900 mt-0.5">
-              {currentCp?.title ?? 'JLPT N4 Ready'}
+              {currentCp?.title ?? 'JLPT N1 Summit'}
             </h2>
             <p className="text-xs text-stone-500 mt-0.5">
               {currentCp?.subtitle}
@@ -70,10 +76,10 @@ export const RoadmapView: React.FC<RoadmapViewProps> = ({
           </div>
           <div className="text-right shrink-0">
             <span className="text-2xl font-bold text-indigo-700">
-              {summary.overallN4Percent}%
+              {summary.targetPercent}%
             </span>
             <span className="block text-[10px] font-semibold uppercase tracking-wider text-stone-400">
-              To N4
+              To {summary.targetJlpt}
             </span>
           </div>
         </div>
@@ -81,7 +87,7 @@ export const RoadmapView: React.FC<RoadmapViewProps> = ({
         <div className="h-2.5 bg-stone-100 rounded-full overflow-hidden">
           <div
             className="h-full bg-gradient-to-r from-indigo-600 to-emerald-600 rounded-full transition-all duration-500"
-            style={{ width: `${summary.overallN4Percent}%` }}
+            style={{ width: `${summary.targetPercent}%` }}
           />
         </div>
 
@@ -113,10 +119,43 @@ export const RoadmapView: React.FC<RoadmapViewProps> = ({
         </div>
       </div>
 
+      {/* Filter Pills */}
+      <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+        {(
+          [
+            ['active', 'Active Path'],
+            ['N5', 'N5'],
+            ['N4', 'N4'],
+            ['N3', 'N3'],
+            ['N2', 'N2'],
+            ['N1', 'N1'],
+          ] as const
+        ).map(([key, label]) => {
+          const selected = filterLevel === key;
+          const isUnlocked =
+            key === 'active' || summary.unlockedLevels.includes(key);
+          return (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setFilterLevel(key)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-semibold border shrink-0 transition flex items-center gap-1 ${
+                selected
+                  ? 'bg-indigo-700 text-white border-indigo-700'
+                  : 'bg-white text-stone-600 border-stone-200 hover:border-indigo-300'
+              }`}
+            >
+              {!isUnlocked && <Lock className="w-3 h-3 opacity-70" />}
+              <span>{label}</span>
+            </button>
+          );
+        })}
+      </div>
+
       {/* Vertical Checkpoint Path */}
       <div className="relative pl-1">
-        {summary.checkpoints.map((cp, idx) => {
-          const isLast = idx === summary.checkpoints.length - 1;
+        {visibleCheckpoints.map((cp, idx) => {
+          const isLast = idx === visibleCheckpoints.length - 1;
           const isExpanded = expandedId === cp.id;
           const isCompleted = cp.status === 'completed';
           const isCurrent = cp.status === 'current';
@@ -315,6 +354,12 @@ export const RoadmapView: React.FC<RoadmapViewProps> = ({
           );
         })}
       </div>
+
+      {!summary.unlockedLevels.includes('N1') && filterLevel === 'active' && (
+        <p className="text-center text-xs text-stone-400 px-4">
+          Next JLPT tier unfolds automatically as you complete checkpoints (or preview N3–N1 above).
+        </p>
+      )}
     </div>
   );
 };
