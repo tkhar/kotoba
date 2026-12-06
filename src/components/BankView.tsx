@@ -1,6 +1,5 @@
 import React, { useMemo, useState } from 'react';
 import { Loader2, Plus, Search, Sparkles, Volume2, X } from 'lucide-react';
-import { speakJapaneseNative } from '../lib/audio';
 import { formatWordForKnownKanji } from '../lib/orthography';
 import { JLPT_ORDER } from '../lib/srs';
 import type {
@@ -18,6 +17,7 @@ interface BankViewProps {
   activeJlpt: JLPTLevel;
   hasApiKey: boolean;
   isSyncing: boolean;
+  onSpeak: (text: string, rate?: number) => void;
   onChangeWordStatus: (id: string, status: ItemStatus) => void;
   onChangeKanjiStatus: (id: string, status: ItemStatus) => void;
   onAddWord: (input: {
@@ -56,6 +56,7 @@ export const BankView: React.FC<BankViewProps> = ({
   activeJlpt,
   hasApiKey,
   isSyncing,
+  onSpeak,
   onChangeWordStatus,
   onChangeKanjiStatus,
   onAddWord,
@@ -306,7 +307,7 @@ export const BankView: React.FC<BankViewProps> = ({
 
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
-                    onClick={() => void speakJapaneseNative(w.kana)}
+                    onClick={() => onSpeak(w.kana)}
                     className="w-8 h-8 rounded-lg bg-stone-50 text-stone-500 hover:text-indigo-700 flex items-center justify-center"
                     aria-label="Speak"
                   >
@@ -399,7 +400,7 @@ export const BankView: React.FC<BankViewProps> = ({
               </div>
 
               <button
-                onClick={() => void speakJapaneseNative(n.reading)}
+                onClick={() => onSpeak(n.reading)}
                 className="w-8 h-8 rounded-lg bg-stone-50 text-stone-500 hover:text-indigo-700 flex items-center justify-center shrink-0"
                 aria-label="Speak name"
               >

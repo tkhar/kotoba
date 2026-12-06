@@ -8,7 +8,6 @@ import {
   Volume2,
   XCircle,
 } from 'lucide-react';
-import { speakJapaneseNative } from '../lib/audio';
 import { containsKanji } from '../lib/orthography';
 import { shuffleChoices } from '../lib/quizShuffle';
 import type { DailyReadingTask, PassageToken } from '../types';
@@ -16,6 +15,7 @@ import type { DailyReadingTask, PassageToken } from '../types';
 interface ReadingSessionProps {
   task: DailyReadingTask;
   defaultFurigana: boolean;
+  onSpeak: (text: string, rate?: number) => void;
   onBack: () => void;
   onCompleteQuiz: (score: number, userAnswers: number[]) => void;
 }
@@ -23,6 +23,7 @@ interface ReadingSessionProps {
 export const ReadingSession: React.FC<ReadingSessionProps> = ({
   task,
   defaultFurigana,
+  onSpeak,
   onBack,
   onCompleteQuiz,
 }) => {
@@ -91,7 +92,7 @@ export const ReadingSession: React.FC<ReadingSessionProps> = ({
           </button>
 
           <button
-            onClick={() => speakJapaneseNative(fullJapaneseText, 0.9)}
+            onClick={() => onSpeak(fullJapaneseText, 0.92)}
             className="px-2.5 py-1.5 rounded-xl text-xs font-semibold bg-white border border-stone-200 text-stone-700 hover:bg-stone-50 flex items-center gap-1"
           >
             <Volume2 className="w-3.5 h-3.5 text-indigo-600" />
@@ -183,7 +184,7 @@ export const ReadingSession: React.FC<ReadingSessionProps> = ({
             </div>
             <button
               onClick={() =>
-                speakJapaneseNative(selectedToken.reading || selectedToken.surface)
+                onSpeak(selectedToken.reading || selectedToken.surface)
               }
               className="w-10 h-10 rounded-xl bg-white border border-indigo-200 flex items-center justify-center text-indigo-700 hover:bg-indigo-100 shrink-0"
               aria-label="Speak word"

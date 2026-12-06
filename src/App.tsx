@@ -1,10 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { BookMarked, CalendarCheck2, Layers, Library } from 'lucide-react';
+import { CalendarCheck2, Layers, Library, Map as MapIcon, PenTool } from 'lucide-react';
 import { BankView } from './components/BankView';
-import { GrammarView } from './components/GrammarView';
+import { KanjiView, type KanjiSubMode } from './components/KanjiView';
 import { ListeningSession } from './components/ListeningSession';
 import { OnboardingCalibration } from './components/OnboardingCalibration';
 import { ReadingSession } from './components/ReadingSession';
+import { RoadmapView } from './components/RoadmapView';
 import { SettingsModal } from './components/SettingsModal';
 import { StudyView } from './components/StudyView';
 import { TodayView } from './components/TodayView';
@@ -29,11 +30,13 @@ import {
   getLocalIsoWeekKey,
   getPreviousLocalDateKey,
 } from './lib/dateUtils';
+import { computeRoadmapCheckpoints, type RoadmapActionTarget } from './lib/roadmap';
 import { computeJlptProgress, createInitialSRS, createKnownSRS, reviewSRS } from './lib/srs';
 import {
   generateDailyAiPack,
   gradeWeeklyWriting,
-  synthesizeGeminiSpeech,
+  speakWithPreferredVoice,
+  synthesizeDialogueSpeech,
 } from './services/gemini';
 import type {
   AppDatabaseState,
@@ -46,12 +49,14 @@ import type {
   WordItem,
 } from './types';
 
-type MainTab = 'today' | 'study' | 'grammar' | 'bank';
+type MainTab = 'today' | 'roadmap' | 'kanji' | 'words' | 'bank';
 type ActiveSession = null | 'reading' | 'listening' | 'writing';
 
 export function App() {
   const [state, setState] = useState<AppDatabaseState | null>(null);
   const [tab, setTab] = useState<MainTab>('today');
+  const [kanjiSubMode, setKanjiSubMode] = useState<KanjiSubMode>('write');
+  const [wordsSubMode, setWordsSubMode] = useState<'words' | 'grammar'>('words');
   const [session, setSession] = useState<ActiveSession>(null);
   const [showSettings, setShowSettings] = useState(false);
 
@@ -120,6 +125,11 @@ export function App() {
   const progress = useMemo(() => {
     if (!state) return null;
     return computeJlptProgress(state.words, state.kanji);
+  }, [state]);
+
+  const roadmapSummary = useMemo(() => {
+    if (!state) return null;
+    return computeRoadmapCheckpoints(state);
   }, [state]);
 
   const dueCardsCount = useMemo(() => {
@@ -232,6 +242,57 @@ export function App() {
         activeJlpt: computeJlptProgress(prev.words, nextKanji).activeLevel,
       };
     });
+  };
+
+  const handleRecordKanjiStrokePractice = (kanjiId: string) => {
+    updateState((prev) => ({
+      ...prev,
+      kanji: prev.kanji.map((k) =>
+        k.id === kanjiId
+          ? {
+              ...k,
+              strokePracticedCount: (k.strokePracticedCount ?? 0) + 1,
+              status: k.status === 'unseen' ? 'learning' : k.status,
+            }
+          : k
+      ),
+    }));
+  };
+
+  const handleSpeak = (text: string, rate?: number) => {
+    if (!state) return;
+    void speakWithPreferredVoice(text, {
+      apiKey: state.settings.geminiApiKey,
+      ttsModel: state.settings.ttsModel,
+      ttsVoice: state.settings.ttsVoice,
+      preferGeminiVoice: state.settings.preferGeminiVoice,
+      rate,
+    });
+  };
+
+  const handleRoadmapAction = (target: RoadmapActionTarget) => {
+    setSession(null);
+    if (target === 'words-srs') {
+      setWordsSubMode('words');
+      setTab('words');
+    } else if (target === 'grammar') {
+      setWordsSubMode('grammar');
+      setTab('words');
+    } else if (target === 'kanji-flashcards') {
+      setKanjiSubMode('flashcards');
+      setTab('kanji');
+    } else if (target === 'kanji-write') {
+      setKanjiSubMode('write');
+      setTab('kanji');
+    } else if (target === 'kanji-names') {
+      setKanjiSubMode('names');
+      setTab('kanji');
+    } else if (target === 'writing') {
+      setSession('writing');
+    } else if (target === 'ai-replenish') {
+      setTab('bank');
+      void handleSyncDailyAi(false, { replenishOnly: true });
+    }
   };
 
   const handleRecordNameDrill = (
@@ -395,7 +456,7 @@ export function App() {
     updateState(() => restored);
   };
 
-  if (!state || !progress) {
+  if (!state || !progress || !roadmapSummary) {
     return (
       <div className="min-h-screen bg-washi flex items-center justify-center text-sm text-stone-500">
         Loading Kotoba...
@@ -422,6 +483,7 @@ export function App() {
   );
   const weeklyGrammar = state.grammar.filter((g) => g.weekKey === weekKey);
   const hasApiKey = Boolean(state.settings.geminiApiKey.trim());
+  const preferGeminiVoice = state.settings.preferGeminiVoice ?? true;
 
   return (
     <div className="min-h-screen bg-washi text-sumi flex flex-col max-w-lg mx-auto pt-safe">
@@ -430,6 +492,7 @@ export function App() {
           <ReadingSession
             task={readingTask}
             defaultFurigana={state.settings.showFuriganaDefault}
+            onSpeak={handleSpeak}
             onBack={() => setSession(null)}
             onCompleteQuiz={(score, userAnswers) => {
               updateState((prev) => ({
@@ -451,23 +514,24 @@ export function App() {
           <ListeningSession
             task={listeningTask}
             hasApiKey={hasApiKey}
+            preferGeminiVoice={preferGeminiVoice}
+            onSpeak={handleSpeak}
             onGenerateGeminiAudio={async () => {
-              const script = listeningTask.lines
-                .map((l) => l.japanese)
-                .join('\n\n');
-              const wav = await synthesizeGeminiSpeech(
-                state.settings.geminiApiKey,
-                state.settings.ttsModel,
-                state.settings.ttsVoice,
-                script
-              );
+              const { audioWavDataUrl, speakerVoices } =
+                await synthesizeDialogueSpeech(
+                  state.settings.geminiApiKey,
+                  state.settings.ttsModel,
+                  state.settings.ttsVoice,
+                  listeningTask.lines
+                );
               updateState((prev) => ({
                 ...prev,
                 dailyListenings: {
                   ...prev.dailyListenings,
                   [todayKey]: {
                     ...prev.dailyListenings[todayKey],
-                    audioWavDataUrl: wav,
+                    audioWavDataUrl,
+                    speakerVoices,
                     audioSource: 'gemini-tts',
                   },
                 },
@@ -508,6 +572,7 @@ export function App() {
             pastTasks={pastWritings}
             grammarList={state.grammar}
             hasApiKey={hasApiKey}
+            onSpeak={handleSpeak}
             onSaveDraft={(draft) => {
               updateState((prev) => ({
                 ...prev,
@@ -551,7 +616,9 @@ export function App() {
             weekKey={weekKey}
             streak={state.streak}
             progress={progress}
+            roadmapSummary={roadmapSummary}
             hasApiKey={hasApiKey}
+            preferGeminiVoice={preferGeminiVoice}
             lastAiSyncDate={state.lastAiSyncDate}
             isSyncing={isSyncing}
             syncError={syncError}
@@ -565,26 +632,47 @@ export function App() {
             onOpenReading={() => setSession('reading')}
             onOpenListening={() => setSession('listening')}
             onOpenWriting={() => setSession('writing')}
-            onGoToGrammar={() => setTab('grammar')}
-            onGoToStudy={() => setTab('study')}
+            onGoToRoadmap={() => setTab('roadmap')}
+            onGoToGrammar={() => {
+              setWordsSubMode('grammar');
+              setTab('words');
+            }}
+            onGoToStudy={() => {
+              setWordsSubMode('words');
+              setTab('words');
+            }}
             onOpenSettings={() => setShowSettings(true)}
           />
-        ) : tab === 'study' ? (
-          <StudyView
-            words={state.words}
+        ) : tab === 'roadmap' ? (
+          <RoadmapView
+            summary={roadmapSummary}
+            activeJlpt={state.activeJlpt}
+            hasApiKey={hasApiKey}
+            onNavigateAction={handleRoadmapAction}
+          />
+        ) : tab === 'kanji' ? (
+          <KanjiView
             kanji={state.kanji}
             nameDrills={state.nameDrills}
             activeJlpt={state.activeJlpt}
-            onGradeWord={handleGradeWord}
+            initialSubMode={kanjiSubMode}
+            onSpeak={handleSpeak}
             onGradeKanji={handleGradeKanji}
+            onRecordKanjiStrokePractice={handleRecordKanjiStrokePractice}
             onRecordNameDrill={handleRecordNameDrill}
           />
-        ) : tab === 'grammar' ? (
-          <GrammarView
+        ) : tab === 'words' ? (
+          <StudyView
+            words={state.words}
+            kanji={state.kanji}
             grammar={state.grammar}
             currentWeekKey={weekKey}
+            activeJlpt={state.activeJlpt}
             hasApiKey={hasApiKey}
             isSyncing={isSyncing}
+            initialSubMode={wordsSubMode}
+            onSpeak={handleSpeak}
+            onGradeWord={handleGradeWord}
             onGenerateWeeklyGrammar={() =>
               handleSyncDailyAi(false, { forceWeekly: true })
             }
@@ -605,6 +693,7 @@ export function App() {
             activeJlpt={state.activeJlpt}
             hasApiKey={hasApiKey}
             isSyncing={isSyncing}
+            onSpeak={handleSpeak}
             onChangeWordStatus={handleChangeWordStatus}
             onChangeKanjiStatus={handleChangeKanjiStatus}
             onAddWord={handleAddWord}
@@ -619,12 +708,13 @@ export function App() {
       {/* Bottom Tab Navigation (hidden inside focused reading/listening/writing sessions) */}
       {session === null && (
         <nav className="fixed bottom-0 inset-x-0 z-40 bg-white/95 backdrop-blur-md border-t border-stone-200/80 pb-safe">
-          <div className="max-w-lg mx-auto grid grid-cols-4 px-2 pt-1.5">
+          <div className="max-w-lg mx-auto grid grid-cols-5 px-1.5 pt-1.5">
             {(
               [
                 ['today', 'Today', CalendarCheck2],
-                ['study', 'Study', Layers],
-                ['grammar', 'Grammar', BookMarked],
+                ['roadmap', 'Roadmap', MapIcon],
+                ['kanji', 'Kanji', PenTool],
+                ['words', 'Words', Layers],
                 ['bank', 'Bank', Library],
               ] as const
             ).map(([key, label, Icon]) => {

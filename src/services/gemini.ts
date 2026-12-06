@@ -1,4 +1,10 @@
-import { pcm16Base64ToWavDataUrl } from '../lib/audio';
+import {
+  assignVoicesToSpeakers,
+  concatWavDataUrls,
+  pcm16Base64ToWavDataUrl,
+  playWavDataUrl,
+  speakJapaneseNative,
+} from '../lib/audio';
 import { getLocalDateKey, getLocalIsoWeekKey } from '../lib/dateUtils';
 import { formatWordForKnownKanji, sanitizeTokensWithKnownKanji } from '../lib/orthography';
 import { shuffleQuizItemChoices } from '../lib/quizShuffle';
@@ -10,6 +16,7 @@ import type {
   GrammarPoint,
   JLPTLevel,
   KanjiItem,
+  ListeningLine,
   NameExample,
   PassageToken,
   QuizQuestion,
@@ -405,6 +412,185 @@ export async function synthesizeGeminiSpeech(
   return pcm16Base64ToWavDataUrl(rawBase64, 24000, 1);
 }
 
+const ttsSnippetCache = new Map<string, string>();
+const MAX_TTS_SNIPPET_CACHE = 80;
+
+function extractInlineAudioDataUrl(payload: GeminiResponsePayload): string | null {
+  const parts = payload.candidates?.[0]?.content?.parts ?? [];
+  const audioPart = parts.find((p) => p.inlineData?.data);
+  const rawBase64 = audioPart?.inlineData?.data;
+  if (!rawBase64) return null;
+  return pcm16Base64ToWavDataUrl(rawBase64, 24000, 1);
+}
+
+/**
+ * Synthesizes a dialogue with a distinct Gemini voice per unique speaker.
+ * - 1 speaker: single TTS call
+ * - 2 speakers: tries native `multiSpeakerVoiceConfig` in 1 call (with format fallback),
+ *   then falls back to per-line synthesis + WAV concatenation.
+ * - 3+ speakers: synthesizes each line with its assigned voice and stitches WAV buffers.
+ */
+export async function synthesizeDialogueSpeech(
+  apiKey: string,
+  ttsModel: string,
+  primaryVoice: string,
+  lines: ListeningLine[]
+): Promise<{ audioWavDataUrl: string; speakerVoices: Record<string, string> }> {
+  if (lines.length === 0) {
+    throw new Error('Listening script has no lines to synthesize.');
+  }
+
+  const normalizedSpeakers = lines.map((l) => l.speaker?.trim() || 'Narrator');
+  const speakerVoices = assignVoicesToSpeakers(normalizedSpeakers, primaryVoice);
+  const uniqueSpeakers = Object.keys(speakerVoices);
+
+  if (uniqueSpeakers.length <= 1) {
+    const onlySpeaker = uniqueSpeakers[0] ?? 'Narrator';
+    const text = lines.map((l) => l.japanese).join('\n\n');
+    const audioWavDataUrl = await synthesizeGeminiSpeech(
+      apiKey,
+      ttsModel,
+      speakerVoices[onlySpeaker] || primaryVoice,
+      text
+    );
+    return { audioWavDataUrl, speakerVoices };
+  }
+
+  if (uniqueSpeakers.length === 2) {
+    const speakerVoiceConfigs = uniqueSpeakers.map((speaker) => ({
+      speaker,
+      voiceConfig: {
+        prebuiltVoiceConfig: {
+          voiceName: speakerVoices[speaker],
+        },
+      },
+    }));
+
+    const multiSpeakerConfig = {
+      responseModalities: ['AUDIO'],
+      speechConfig: {
+        multiSpeakerVoiceConfig: {
+          speakerVoiceConfigs,
+        },
+      },
+    };
+
+    // Attempt 1: Structured parts with speechMetadata.speaker
+    try {
+      const { payload } = await callGeminiEndpoint(
+        apiKey,
+        ttsModel || DEFAULT_TTS_MODEL,
+        {
+          contents: [
+            {
+              role: 'user',
+              parts: lines.map((l, idx) => ({
+                text: l.japanese,
+                speechMetadata: { speaker: normalizedSpeakers[idx] },
+              })),
+            },
+          ],
+          generationConfig: multiSpeakerConfig,
+        },
+        'tts'
+      );
+      const wav = extractInlineAudioDataUrl(payload);
+      if (wav) return { audioWavDataUrl: wav, speakerVoices };
+    } catch {
+      // Try labeled-transcript multi-speaker format before falling back to per-line stitching
+    }
+
+    // Attempt 2: Single prompt with explicit `Speaker: line` tags
+    try {
+      const taggedTranscript = lines
+        .map((l, idx) => `${normalizedSpeakers[idx]}: ${l.japanese}`)
+        .join('\n');
+      const { payload } = await callGeminiEndpoint(
+        apiKey,
+        ttsModel || DEFAULT_TTS_MODEL,
+        {
+          contents: [
+            {
+              role: 'user',
+              parts: [{ text: taggedTranscript }],
+            },
+          ],
+          generationConfig: multiSpeakerConfig,
+        },
+        'tts'
+      );
+      const wav = extractInlineAudioDataUrl(payload);
+      if (wav) return { audioWavDataUrl: wav, speakerVoices };
+    } catch {
+      // Fall through to per-line synthesis with distinct voices + WAV concatenation
+    }
+  }
+
+  // 3+ speakers or fallback: synthesize each line with its assigned speaker voice and stitch
+  const lineWavs: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const speaker = normalizedSpeakers[i];
+    const voice = speakerVoices[speaker] || primaryVoice;
+    const lineWav = await synthesizeGeminiSpeech(
+      apiKey,
+      ttsModel,
+      voice,
+      lines[i].japanese
+    );
+    lineWavs.push(lineWav);
+  }
+
+  return {
+    audioWavDataUrl: concatWavDataUrls(lineWavs, 350),
+    speakerVoices,
+  };
+}
+
+/**
+ * Speaks short Japanese text using Gemini AI Voice by default (with LRU cache),
+ * automatically falling back to native iOS speech if offline, keyless, or errored.
+ */
+export async function speakWithPreferredVoice(
+  text: string,
+  opts: {
+    apiKey?: string;
+    ttsModel?: string;
+    ttsVoice?: string;
+    preferGeminiVoice?: boolean;
+    rate?: number;
+  }
+): Promise<void> {
+  const cleanText = text.trim();
+  if (!cleanText) return;
+
+  const cleanKey = opts.apiKey?.trim() ?? '';
+  const shouldUseGemini = opts.preferGeminiVoice !== false && cleanKey.length > 0;
+
+  if (!shouldUseGemini) {
+    await speakJapaneseNative(cleanText, opts.rate ?? 0.95);
+    return;
+  }
+
+  const model = opts.ttsModel || DEFAULT_TTS_MODEL;
+  const voice = opts.ttsVoice || 'Kore';
+  const cacheKey = `${model}:${voice}:${cleanText}`;
+
+  try {
+    let wav = ttsSnippetCache.get(cacheKey);
+    if (!wav) {
+      wav = await synthesizeGeminiSpeech(cleanKey, model, voice, cleanText);
+      if (ttsSnippetCache.size >= MAX_TTS_SNIPPET_CACHE) {
+        const oldestKey = ttsSnippetCache.keys().next().value;
+        if (oldestKey) ttsSnippetCache.delete(oldestKey);
+      }
+      ttsSnippetCache.set(cacheKey, wav);
+    }
+    await playWavDataUrl(wav, opts.rate ?? 1.0);
+  } catch {
+    await speakJapaneseNative(cleanText, opts.rate ?? 0.95);
+  }
+}
+
 interface GeneratedDailyJson {
   reading?: {
     title: string;
@@ -547,8 +733,8 @@ ${
   },
 - "listening": {
     "title": string (English title),
-    "isDialogue": boolean,
-    "lines": array of 4-6 lines { "speaker": string, "japanese": string, "reading": string, "english": string },
+    "isDialogue": boolean (prefer true with 2-3 distinct speakers having a natural everyday exchange),
+    "lines": array of 4-6 lines { "speaker": string (e.g. "Tanaka", "Miki", or a 3rd speaker), "japanese": string, "reading": string, "english": string },
     "quiz": array of 3 comprehension questions { "question": string, "choices": [4 strings], "correctIndex": number (0..3), "explanation": string }
   },`
 }
@@ -741,20 +927,19 @@ Return ONLY valid JSON.`;
 
   let ttsWarning: string | undefined;
   if (data.listening && !options?.replenishOnly) {
-    const scriptText = data.listening.lines
-      .map((line) => line.japanese)
-      .join('\n\n');
-
     let audioWavDataUrl: string | undefined;
+    let speakerVoices: Record<string, string> | undefined;
     let audioSource: 'gemini-tts' | 'ios-speech' = 'ios-speech';
 
     try {
-      audioWavDataUrl = await synthesizeGeminiSpeech(
+      const synth = await synthesizeDialogueSpeech(
         apiKey,
         ttsModel,
         ttsVoice,
-        scriptText
+        data.listening.lines ?? []
       );
+      audioWavDataUrl = synth.audioWavDataUrl;
+      speakerVoices = synth.speakerVoices;
       audioSource = 'gemini-tts';
     } catch (err) {
       ttsWarning =
@@ -778,6 +963,7 @@ Return ONLY valid JSON.`;
       ),
       audioWavDataUrl,
       audioSource,
+      speakerVoices,
       completed: false,
       playCount: 0,
       source: 'ai',

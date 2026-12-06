@@ -5,6 +5,7 @@ import {
   DEFAULT_TEXT_MODEL,
   DEFAULT_TTS_MODEL,
   resetGeminiModelCaches,
+  synthesizeDialogueSpeech,
   verifyGeminiApiKey,
 } from '../services/gemini';
 
@@ -101,5 +102,107 @@ describe('Gemini model migration & live auto-discovery', () => {
     expect(result.verifiedTtsModel).toBe('gemini-3.8-flash-tts');
     expect(result.textModels).not.toContain('gemini-2.5-flash');
     expect(result.textModels).toContain('gemini-3.8-flash');
+  });
+
+  it('uses multiSpeakerVoiceConfig with 2 distinct voices for 2-speaker dialogues', async () => {
+    const capturedBodies: Array<Record<string, unknown>> = [];
+    const samplePcmBase64 = btoa(String.fromCharCode(1, 0, 2, 0));
+
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      if (init?.body) {
+        capturedBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ inlineData: { data: samplePcmBase64 } }],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as unknown as typeof fetch;
+
+    const result = await synthesizeDialogueSpeech(
+      'AIza-test',
+      'gemini-3.8-flash-tts',
+      'Kore',
+      [
+        { speaker: 'Yamada', japanese: 'こんにちは。', reading: 'こんにちは。', english: 'Hi.' },
+        { speaker: 'Kawaguchi', japanese: '元気ですか。', reading: 'げんきですか。', english: 'How are you?' },
+      ]
+    );
+
+    expect(capturedBodies).toHaveLength(1);
+    const genCfg = capturedBodies[0].generationConfig as {
+      speechConfig?: {
+        multiSpeakerVoiceConfig?: {
+          speakerVoiceConfigs?: Array<{
+            speaker: string;
+            voiceConfig: { prebuiltVoiceConfig: { voiceName: string } };
+          }>;
+        };
+      };
+    };
+    const configs = genCfg.speechConfig?.multiSpeakerVoiceConfig?.speakerVoiceConfigs ?? [];
+    expect(configs).toHaveLength(2);
+    expect(configs[0].speaker).toBe('Yamada');
+    expect(configs[1].speaker).toBe('Kawaguchi');
+    expect(configs[0].voiceConfig.prebuiltVoiceConfig.voiceName).not.toBe(
+      configs[1].voiceConfig.prebuiltVoiceConfig.voiceName
+    );
+    expect(result.audioWavDataUrl.startsWith('data:audio/wav;base64,')).toBe(true);
+    expect(result.speakerVoices['Yamada']).toBe('Kore');
+    expect(result.speakerVoices['Kawaguchi']).not.toBe('Kore');
+  });
+
+  it('synthesizes each line with its speaker voice and stitches WAV audio for 3-speaker dialogues', async () => {
+    const requestedVoices: string[] = [];
+    const samplePcmBase64 = btoa(String.fromCharCode(1, 0, 2, 0));
+
+    globalThis.fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const parsed = JSON.parse(String(init?.body ?? '{}')) as {
+        generationConfig?: {
+          speechConfig?: {
+            voiceConfig?: { prebuiltVoiceConfig?: { voiceName?: string } };
+          };
+        };
+      };
+      const voiceName =
+        parsed.generationConfig?.speechConfig?.voiceConfig?.prebuiltVoiceConfig?.voiceName;
+      if (voiceName) requestedVoices.push(voiceName);
+
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [{ inlineData: { data: samplePcmBase64 } }],
+              },
+            },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as unknown as typeof fetch;
+
+    const result = await synthesizeDialogueSpeech(
+      'AIza-test',
+      'gemini-3.8-flash-tts',
+      'Kore',
+      [
+        { speaker: 'A', japanese: 'おはよう。', reading: 'おはよう。', english: 'Morning.' },
+        { speaker: 'B', japanese: 'おはよう！', reading: 'おはよう！', english: 'Morning!' },
+        { speaker: 'C', japanese: '行こう。', reading: 'いこう。', english: 'Let’s go.' },
+      ]
+    );
+
+    expect(requestedVoices).toHaveLength(3);
+    expect(new Set(requestedVoices).size).toBe(3);
+    expect(Object.keys(result.speakerVoices)).toEqual(['A', 'B', 'C']);
+    expect(result.audioWavDataUrl.startsWith('data:audio/wav;base64,')).toBe(true);
   });
 });

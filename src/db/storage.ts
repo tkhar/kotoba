@@ -100,6 +100,7 @@ function hydrateLoadedState(raw: AppDatabaseState): AppDatabaseState {
       ...(raw.settings ?? {}),
       textModel,
       ttsModel,
+      preferGeminiVoice: raw.settings?.preferGeminiVoice ?? true,
     },
     words: Array.isArray(raw.words) && raw.words.length > 0 ? raw.words : defaults.words,
     kanji: Array.isArray(raw.kanji) && raw.kanji.length > 0 ? raw.kanji : defaults.kanji,

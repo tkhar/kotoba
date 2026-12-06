@@ -854,6 +854,7 @@ export function createInitialDatabaseState(now = Date.now()): AppDatabaseState {
       ttsModel: 'gemini-3.8-flash-tts',
       ttsVoice: 'Kore',
       showFuriganaDefault: false,
+      preferGeminiVoice: true,
     },
   };
 }

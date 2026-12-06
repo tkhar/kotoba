@@ -9,7 +9,6 @@ import {
   Volume2,
   XCircle,
 } from 'lucide-react';
-import { speakJapaneseNative } from '../lib/audio';
 import { shuffleChoices } from '../lib/quizShuffle';
 import type { GrammarPoint } from '../types';
 
@@ -18,6 +17,7 @@ interface GrammarViewProps {
   currentWeekKey: string;
   hasApiKey: boolean;
   isSyncing: boolean;
+  onSpeak: (text: string, rate?: number) => void;
   onGenerateWeeklyGrammar: () => Promise<void>;
   onCompleteGrammar: (grammarId: string, score: number) => void;
 }
@@ -27,6 +27,7 @@ export const GrammarView: React.FC<GrammarViewProps> = ({
   currentWeekKey,
   hasApiKey,
   isSyncing,
+  onSpeak,
   onGenerateWeeklyGrammar,
   onCompleteGrammar,
 }) => {
@@ -122,7 +123,7 @@ export const GrammarView: React.FC<GrammarViewProps> = ({
                   <p className="text-xs text-stone-600">{ex.en}</p>
                 </div>
                 <button
-                  onClick={() => void speakJapaneseNative(ex.ja)}
+                  onClick={() => onSpeak(ex.ja)}
                   className="w-9 h-9 rounded-xl bg-white border border-stone-200 flex items-center justify-center text-indigo-700 shrink-0"
                   aria-label="Hear example"
                 >

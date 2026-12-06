@@ -45,6 +45,7 @@ export interface KanjiItem {
   tier?: number;
   status: ItemStatus;
   srs: SRSState;
+  strokePracticedCount?: number;
   addedAt: number;
   source: 'seed' | 'ai' | 'user';
 }
@@ -131,6 +132,7 @@ export interface DailyListeningTask {
   quiz: QuizQuestion[];
   audioWavDataUrl?: string;
   audioSource: 'gemini-tts' | 'ios-speech';
+  speakerVoices?: Record<string, string>;
   completed: boolean;
   quizScore?: number;
   userAnswers?: number[];
@@ -198,6 +200,7 @@ export interface UserSettings {
   ttsModel: string;
   ttsVoice: string;
   showFuriganaDefault: boolean;
+  preferGeminiVoice?: boolean;
 }
 
 export interface AppDatabaseState {

@@ -11,6 +11,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
+import { GEMINI_VOICE_POOL } from '../lib/audio';
 import {
   DEFAULT_TEXT_MODEL,
   DEFAULT_TTS_MODEL,
@@ -31,7 +32,7 @@ interface SettingsModalProps {
   onClose: () => void;
 }
 
-const GEMINI_VOICES = ['Kore', 'Aoede', 'Zephyr', 'Puck'];
+const GEMINI_VOICES = [...GEMINI_VOICE_POOL];
 
 const TEXT_MODEL_PRESETS = [
   'gemini-3.8-flash',
@@ -73,6 +74,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [discoveredTextModels, setDiscoveredTextModels] = useState<string[]>([]);
   const [discoveredTtsModels, setDiscoveredTtsModels] = useState<string[]>([]);
   const [ttsVoice, setTtsVoice] = useState(settings.ttsVoice);
+  const [preferGeminiVoice, setPreferGeminiVoice] = useState(
+    settings.preferGeminiVoice ?? true
+  );
   const [showFuriganaDefault, setShowFuriganaDefault] = useState(
     settings.showFuriganaDefault
   );
@@ -126,6 +130,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       textModel,
       ttsModel,
       ttsVoice,
+      preferGeminiVoice,
       showFuriganaDefault,
     };
 
@@ -279,6 +284,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               ))}
             </select>
           </div>
+
+          <label className="flex items-center justify-between pt-1 text-xs font-medium text-stone-700">
+            <span>Default to Gemini AI Voice (falls back to device voice offline)</span>
+            <input
+              type="checkbox"
+              checked={preferGeminiVoice}
+              onChange={(e) => setPreferGeminiVoice(e.target.checked)}
+              className="w-4 h-4 accent-indigo-700"
+            />
+          </label>
 
           <label className="flex items-center justify-between pt-1 text-xs font-medium text-stone-700">
             <span>Show furigana by default in readings</span>

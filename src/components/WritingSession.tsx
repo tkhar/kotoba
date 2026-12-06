@@ -7,7 +7,6 @@ import {
   Sparkles,
   Volume2,
 } from 'lucide-react';
-import { speakJapaneseNative } from '../lib/audio';
 import type { GrammarPoint, WeeklyWritingTask } from '../types';
 
 interface WritingSessionProps {
@@ -15,6 +14,7 @@ interface WritingSessionProps {
   pastTasks: WeeklyWritingTask[];
   grammarList: GrammarPoint[];
   hasApiKey: boolean;
+  onSpeak: (text: string, rate?: number) => void;
   onSaveDraft: (text: string) => void;
   onSubmitForGrading: (text: string) => Promise<void>;
   onOpenSettings: () => void;
@@ -26,6 +26,7 @@ export const WritingSession: React.FC<WritingSessionProps> = ({
   pastTasks,
   grammarList,
   hasApiKey,
+  onSpeak,
   onSaveDraft,
   onSubmitForGrading,
   onOpenSettings,
@@ -232,7 +233,7 @@ export const WritingSession: React.FC<WritingSessionProps> = ({
                 Natural Corrected Version
               </span>
               <button
-                onClick={() => void speakJapaneseNative(task.grade!.correctedJapanese)}
+                onClick={() => onSpeak(task.grade!.correctedJapanese)}
                 className="text-emerald-700 p-1"
                 aria-label="Listen to corrected Japanese"
               >

@@ -12,13 +12,19 @@ import {
   Volume2,
   XCircle,
 } from 'lucide-react';
-import { speakJapaneseNative, stopNativeSpeech } from '../lib/audio';
+import {
+  speakJapaneseNative,
+  stopActiveAudio,
+  stopNativeSpeech,
+} from '../lib/audio';
 import { shuffleChoices } from '../lib/quizShuffle';
 import type { DailyListeningTask } from '../types';
 
 interface ListeningSessionProps {
   task: DailyListeningTask;
   hasApiKey: boolean;
+  preferGeminiVoice: boolean;
+  onSpeak: (text: string, rate?: number) => void;
   onGenerateGeminiAudio?: () => Promise<void>;
   onIncrementPlayCount: () => void;
   onCompleteQuiz: (score: number, userAnswers: number[]) => void;
@@ -28,6 +34,8 @@ interface ListeningSessionProps {
 export const ListeningSession: React.FC<ListeningSessionProps> = ({
   task,
   hasApiKey,
+  preferGeminiVoice,
+  onSpeak,
   onGenerateGeminiAudio,
   onIncrementPlayCount,
   onCompleteQuiz,
@@ -35,6 +43,7 @@ export const ListeningSession: React.FC<ListeningSessionProps> = ({
 }) => {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const playbackCancelledRef = useRef(false);
+  const autoSynthRef = useRef<string | null>(null);
 
   const [isPlaying, setIsPlaying] = useState(false);
   const [slowMode, setSlowMode] = useState(false);
@@ -58,12 +67,31 @@ export const ListeningSession: React.FC<ListeningSessionProps> = ({
   useEffect(() => {
     return () => {
       playbackCancelledRef.current = true;
+      stopActiveAudio();
       stopNativeSpeech();
       if (audioRef.current) {
         audioRef.current.pause();
       }
     };
   }, []);
+
+  // Automatically upgrade to multi-speaker Gemini voice by default when API key is configured
+  useEffect(() => {
+    if (!hasApiKey || !preferGeminiVoice || !onGenerateGeminiAudio) return;
+    const uniqueSpeakers = new Set(
+      task.lines.map((l) => l.speaker?.trim() || 'Narrator')
+    );
+    const needsMultiSpeakerUpgrade =
+      uniqueSpeakers.size >= 2 &&
+      (!task.speakerVoices || Object.keys(task.speakerVoices).length < 2);
+    const needsAudio = !task.audioWavDataUrl || needsMultiSpeakerUpgrade;
+
+    if (needsAudio && autoSynthRef.current !== task.id && !isGeneratingAudio) {
+      autoSynthRef.current = task.id;
+      void handleUpgradeToGeminiAudio();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [task.id, hasApiKey, preferGeminiVoice, task.audioWavDataUrl]);
 
   useEffect(() => {
     if (audioRef.current) {
@@ -175,7 +203,11 @@ export const ListeningSession: React.FC<ListeningSessionProps> = ({
         </button>
 
         <span className="px-2.5 py-1 rounded-full bg-sky-50 border border-sky-200 text-sky-800 text-xs font-semibold">
-          {task.audioSource === 'gemini-tts' ? 'Gemini AI Voice' : 'Device Japanese Voice'}
+          {task.audioSource === 'gemini-tts'
+            ? task.speakerVoices && Object.keys(task.speakerVoices).length >= 2
+              ? 'Gemini Multi-Voice'
+              : 'Gemini AI Voice'
+            : 'Device Japanese Voice'}
         </span>
       </div>
 
@@ -240,24 +272,36 @@ export const ListeningSession: React.FC<ListeningSessionProps> = ({
             <span>·</span>
             <span>{task.lines.length} spoken lines</span>
           </div>
+
+          {task.speakerVoices && Object.keys(task.speakerVoices).length > 0 && (
+            <div className="flex flex-wrap items-center justify-center gap-1.5">
+              {Object.entries(task.speakerVoices).map(([speaker, voice]) => (
+                <span
+                  key={speaker}
+                  className="px-2 py-0.5 rounded-full bg-white border border-stone-200 text-[10px] font-semibold text-stone-600"
+                >
+                  {speaker} · {voice}
+                </span>
+              ))}
+            </div>
+          )}
         </div>
 
-        {!task.audioWavDataUrl && hasApiKey && onGenerateGeminiAudio && (
+        {isGeneratingAudio && (
+          <div className="w-full px-3 py-2.5 rounded-xl bg-indigo-50 border border-indigo-200 text-indigo-800 text-xs font-semibold flex items-center justify-center gap-2">
+            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            <span>Synthesizing multi-speaker Gemini Japanese audio...</span>
+          </div>
+        )}
+
+        {!task.audioWavDataUrl && !isGeneratingAudio && hasApiKey && onGenerateGeminiAudio && (
           <button
             disabled={isGeneratingAudio}
             onClick={handleUpgradeToGeminiAudio}
             className="w-full min-h-[42px] px-3 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-800 text-xs font-semibold flex items-center justify-center gap-1.5 transition"
           >
-            {isGeneratingAudio ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Sparkles className="w-3.5 h-3.5" />
-            )}
-            <span>
-              {isGeneratingAudio
-                ? 'Synthesizing natural Gemini Japanese audio...'
-                : 'Synthesize Natural Gemini AI Voice for This Clip'}
-            </span>
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Synthesize Natural Gemini AI Voice for This Clip</span>
           </button>
         )}
 
@@ -291,7 +335,7 @@ export const ListeningSession: React.FC<ListeningSessionProps> = ({
                 <button
                   key={idx}
                   type="button"
-                  onClick={() => speakJapaneseNative(line.japanese, slowMode ? 0.75 : 0.94)}
+                  onClick={() => onSpeak(line.japanese, slowMode ? 0.8 : 1.0)}
                   className={`w-full text-left p-3 rounded-2xl border transition flex items-start justify-between gap-2 ${
                     activeLineIdx === idx
                       ? 'bg-indigo-50 border-indigo-300'

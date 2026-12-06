@@ -12,6 +12,7 @@ import {
   Sparkles,
   BookMarked,
 } from 'lucide-react';
+import type { RoadmapSummary } from '../lib/roadmap';
 import type { JlptProgressSummary } from '../lib/srs';
 import type {
   DailyListeningTask,
@@ -25,7 +26,9 @@ interface TodayViewProps {
   weekKey: string;
   streak: number;
   progress: JlptProgressSummary;
+  roadmapSummary: RoadmapSummary;
   hasApiKey: boolean;
+  preferGeminiVoice: boolean;
   lastAiSyncDate?: string;
   isSyncing: boolean;
   syncError?: string | null;
@@ -39,6 +42,7 @@ interface TodayViewProps {
   onOpenReading: () => void;
   onOpenListening: () => void;
   onOpenWriting: () => void;
+  onGoToRoadmap: () => void;
   onGoToGrammar: () => void;
   onGoToStudy: () => void;
   onOpenSettings: () => void;
@@ -49,7 +53,9 @@ export const TodayView: React.FC<TodayViewProps> = ({
   weekKey,
   streak,
   progress,
+  roadmapSummary,
   hasApiKey,
+  preferGeminiVoice,
   lastAiSyncDate,
   isSyncing,
   syncError,
@@ -63,11 +69,13 @@ export const TodayView: React.FC<TodayViewProps> = ({
   onOpenReading,
   onOpenListening,
   onOpenWriting,
+  onGoToRoadmap,
   onGoToGrammar,
   onGoToStudy,
   onOpenSettings,
 }) => {
-  const activeStats = progress.levels[progress.activeLevel];
+  const currentCheckpoint =
+    roadmapSummary.checkpoints[roadmapSummary.currentCheckpointIndex];
   const needsDailySync = hasApiKey && lastAiSyncDate !== todayKey;
   const grammarDoneCount = weeklyGrammar.filter((g) => g.completed).length;
 
@@ -108,24 +116,34 @@ export const TodayView: React.FC<TodayViewProps> = ({
         </div>
       </header>
 
-      {/* Level Mastery Progress Strip */}
-      <div className="bg-white rounded-2xl border border-stone-200/80 p-3.5 shadow-sm">
-        <div className="flex items-center justify-between text-xs mb-2">
-          <span className="font-semibold text-stone-700">
-            {progress.activeLevel} Mastery Progress
-          </span>
-          <span className="text-stone-500">
-            {activeStats.wordsKnown}/{activeStats.wordsTotal} words ·{' '}
-            {activeStats.kanjiKnown}/{activeStats.kanjiTotal} kanji
+      {/* Roadmap Checkpoint Strip */}
+      <button
+        type="button"
+        onClick={onGoToRoadmap}
+        className="w-full text-left bg-white rounded-2xl border border-stone-200/80 p-3.5 shadow-sm hover:border-indigo-300 transition space-y-2"
+      >
+        <div className="flex items-center justify-between text-xs">
+          <div className="min-w-0">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-indigo-700 block">
+              Checkpoint {roadmapSummary.currentCheckpointIndex + 1}/
+              {roadmapSummary.checkpoints.length} · {roadmapSummary.overallN4Percent}% to N4
+            </span>
+            <span className="font-semibold text-stone-800 truncate block">
+              {currentCheckpoint?.title ?? 'JLPT N4 Ready'}
+            </span>
+          </div>
+          <span className="text-xs font-semibold text-indigo-700 shrink-0 flex items-center gap-0.5">
+            <span>View Roadmap</span>
+            <ChevronRight className="w-3.5 h-3.5" />
           </span>
         </div>
         <div className="h-2 bg-stone-100 rounded-full overflow-hidden">
           <div
-            className="h-full bg-indigo-600 rounded-full transition-all duration-500"
-            style={{ width: `${activeStats.combinedPercent}%` }}
+            className="h-full bg-gradient-to-r from-indigo-600 to-emerald-600 rounded-full transition-all duration-500"
+            style={{ width: `${roadmapSummary.overallN4Percent}%` }}
           />
         </div>
-      </div>
+      </button>
 
       {/* AI Sync Banner */}
       {hasApiKey ? (
@@ -282,8 +300,13 @@ export const TodayView: React.FC<TodayViewProps> = ({
                 </span>
                 <span className="px-1.5 py-0.5 rounded-md bg-stone-100 text-stone-600 text-[10px] font-medium">
                   {listeningTask?.audioSource === 'gemini-tts'
+                    ? listeningTask.speakerVoices &&
+                      Object.keys(listeningTask.speakerVoices).length >= 2
+                      ? 'Gemini Multi-Voice'
+                      : 'Gemini Voice'
+                    : hasApiKey && preferGeminiVoice
                     ? 'Gemini Voice'
-                    : 'iOS Voice'}
+                    : 'Device Voice'}
                 </span>
               </div>
               <p className="font-semibold text-stone-900 truncate mt-0.5">

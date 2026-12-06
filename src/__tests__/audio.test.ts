@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { pcm16Base64ToWavDataUrl } from '../lib/audio';
+import {
+  assignVoicesToSpeakers,
+  concatWavDataUrls,
+  pcm16Base64ToWavDataUrl,
+} from '../lib/audio';
 
 function toBase64(bytes: number[]): string {
   return btoa(String.fromCharCode(...bytes));
@@ -46,5 +50,30 @@ describe('audio PCM to WAV wrapper', () => {
     const first = pcm16Base64ToWavDataUrl(rawPcm, 24000, 1);
     const second = pcm16Base64ToWavDataUrl(first, 24000, 1);
     expect(second).toBe(first);
+  });
+
+  it('assigns distinct Gemini voices for 2, 3, and 4 speakers starting from primaryVoice', () => {
+    const map2 = assignVoicesToSpeakers(['Yamada', 'Kawaguchi', 'Yamada'], 'Aoede');
+    expect(map2['Yamada']).toBe('Aoede');
+    expect(map2['Kawaguchi']).not.toBe('Aoede');
+
+    const map4 = assignVoicesToSpeakers(['A', 'B', 'C', 'D'], 'Kore');
+    expect(new Set(Object.values(map4)).size).toBe(4);
+    expect(map4['A']).toBe('Kore');
+  });
+
+  it('concatenates multiple WAV data URLs with silence gap into one valid RIFF/WAVE file', () => {
+    const wav1 = pcm16Base64ToWavDataUrl(toBase64([1, 0, 2, 0]), 24000, 1); // 4 PCM bytes
+    const wav2 = pcm16Base64ToWavDataUrl(toBase64([3, 0, 4, 0, 5, 0]), 24000, 1); // 6 PCM bytes
+
+    const combined = concatWavDataUrls([wav1, wav2], 100); // 100ms at 24kHz mono 16-bit = 4800 bytes
+    const bytes = fromWavDataUrl(combined);
+    const view = new DataView(bytes.buffer);
+
+    expect(asciiAt(bytes, 0, 4)).toBe('RIFF');
+    expect(asciiAt(bytes, 8, 4)).toBe('WAVE');
+    expect(asciiAt(bytes, 36, 4)).toBe('data');
+    expect(view.getUint32(40, true)).toBe(4 + 4800 + 6);
+    expect(bytes.length).toBe(44 + 4 + 4800 + 6);
   });
 });

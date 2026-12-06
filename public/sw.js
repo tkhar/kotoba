@@ -1,4 +1,5 @@
-const CACHE_NAME = 'kotoba-shell-v2';
+const CACHE_NAME = 'kotoba-shell-v3';
+const KANJIVG_CACHE = 'kotoba-kanjivg-v1';
 const SHELL_ASSETS = [
   './',
   './index.html',
@@ -37,6 +38,27 @@ self.addEventListener('fetch', (event) => {
     request.method !== 'GET' ||
     url.hostname === 'generativelanguage.googleapis.com'
   ) {
+    return;
+  }
+
+  // Cache-first for KanjiVG stroke SVGs so practiced kanji work offline
+  if (
+    url.hostname === 'cdn.jsdelivr.net' &&
+    url.pathname.includes('/KanjiVG/kanjivg')
+  ) {
+    event.respondWith(
+      caches.open(KANJIVG_CACHE).then((cache) =>
+        cache.match(request).then((cached) => {
+          if (cached) return cached;
+          return fetch(request).then((response) => {
+            if (response.ok) {
+              cache.put(request, response.clone());
+            }
+            return response;
+          });
+        })
+      )
+    );
     return;
   }
 

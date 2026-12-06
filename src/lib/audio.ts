@@ -1,3 +1,221 @@
+export const GEMINI_VOICE_POOL = [
+  'Kore',
+  'Charon',
+  'Aoede',
+  'Puck',
+  'Zephyr',
+  'Fenrir',
+  'Leda',
+  'Orus',
+] as const;
+
+export function assignVoicesToSpeakers(
+  speakers: string[],
+  primaryVoice = 'Kore'
+): Record<string, string> {
+  const uniqueSpeakers: string[] = [];
+  for (const raw of speakers) {
+    const clean = raw.trim() || 'Speaker';
+    if (!uniqueSpeakers.includes(clean)) {
+      uniqueSpeakers.push(clean);
+    }
+  }
+
+  const normalizedPrimary = primaryVoice.trim() || GEMINI_VOICE_POOL[0];
+  const orderedPool = [
+    normalizedPrimary,
+    ...GEMINI_VOICE_POOL.filter((v) => v !== normalizedPrimary),
+  ];
+
+  const assigned: Record<string, string> = {};
+  uniqueSpeakers.forEach((speaker, idx) => {
+    assigned[speaker] = orderedPool[idx % orderedPool.length];
+  });
+  return assigned;
+}
+
+interface ParsedWav {
+  sampleRate: number;
+  numChannels: number;
+  bitsPerSample: number;
+  pcmBytes: Uint8Array;
+}
+
+function parseWavDataUrl(dataUrlOrBase64: string): ParsedWav {
+  const bytes = base64ToBytes(dataUrlOrBase64);
+  if (!hasRiffHeader(bytes)) {
+    return {
+      sampleRate: 24000,
+      numChannels: 1,
+      bitsPerSample: 16,
+      pcmBytes: bytes,
+    };
+  }
+
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let sampleRate = 24000;
+  let numChannels = 1;
+  let bitsPerSample = 16;
+  let pcmBytes: Uint8Array = bytes.subarray(44);
+
+  let offset = 12;
+  while (offset + 8 <= bytes.length) {
+    const chunkId = String.fromCharCode(
+      bytes[offset],
+      bytes[offset + 1],
+      bytes[offset + 2],
+      bytes[offset + 3]
+    );
+    const chunkSize = view.getUint32(offset + 4, true);
+    const dataStart = offset + 8;
+    const dataEnd = Math.min(bytes.length, dataStart + chunkSize);
+
+    if (chunkId === 'fmt ' && chunkSize >= 16 && dataStart + 16 <= bytes.length) {
+      numChannels = view.getUint16(dataStart + 2, true) || 1;
+      sampleRate = view.getUint32(dataStart + 4, true) || 24000;
+      bitsPerSample = view.getUint16(dataStart + 14, true) || 16;
+    } else if (chunkId === 'data') {
+      pcmBytes = bytes.subarray(dataStart, dataEnd);
+    }
+
+    const paddedSize = chunkSize + (chunkSize % 2);
+    offset = dataStart + paddedSize;
+  }
+
+  return { sampleRate, numChannels, bitsPerSample, pcmBytes };
+}
+
+function encodeWavDataUrl(
+  pcmBytes: Uint8Array,
+  sampleRate: number,
+  numChannels: number,
+  bitsPerSample = 16
+): string {
+  const blockAlign = (numChannels * bitsPerSample) / 8;
+  const byteRate = sampleRate * blockAlign;
+  const dataSize = pcmBytes.length;
+
+  const wavBuffer = new ArrayBuffer(44 + dataSize);
+  const view = new DataView(wavBuffer);
+
+  writeAscii(view, 0, 'RIFF');
+  view.setUint32(4, 36 + dataSize, true);
+  writeAscii(view, 8, 'WAVE');
+
+  writeAscii(view, 12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, numChannels, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, byteRate, true);
+  view.setUint16(32, blockAlign, true);
+  view.setUint16(34, bitsPerSample, true);
+
+  writeAscii(view, 36, 'data');
+  view.setUint32(40, dataSize, true);
+
+  const outBytes = new Uint8Array(wavBuffer);
+  outBytes.set(pcmBytes, 44);
+
+  return `data:audio/wav;base64,${bytesToBase64(outBytes)}`;
+}
+
+/**
+ * Concatenates multiple WAV data URLs with a clean silence gap between clips
+ * into a single RIFF/WAVE data URL.
+ */
+export function concatWavDataUrls(
+  wavDataUrls: string[],
+  silenceMs = 350
+): string {
+  if (wavDataUrls.length === 0) {
+    return encodeWavDataUrl(new Uint8Array(0), 24000, 1, 16);
+  }
+  if (wavDataUrls.length === 1) {
+    const single = parseWavDataUrl(wavDataUrls[0]);
+    return encodeWavDataUrl(
+      single.pcmBytes,
+      single.sampleRate,
+      single.numChannels,
+      single.bitsPerSample
+    );
+  }
+
+  const parsed = wavDataUrls.map(parseWavDataUrl);
+  const { sampleRate, numChannels, bitsPerSample } = parsed[0];
+  const blockAlign = Math.max(1, (numChannels * bitsPerSample) / 8);
+  const silenceFrames = Math.max(0, Math.round((sampleRate * silenceMs) / 1000));
+  const silenceBytes = silenceFrames * blockAlign;
+
+  let totalLength = 0;
+  parsed.forEach((clip, idx) => {
+    totalLength += clip.pcmBytes.length;
+    if (idx < parsed.length - 1) {
+      totalLength += silenceBytes;
+    }
+  });
+
+  const combined = new Uint8Array(totalLength);
+  let cursor = 0;
+  parsed.forEach((clip, idx) => {
+    combined.set(clip.pcmBytes, cursor);
+    cursor += clip.pcmBytes.length;
+    if (idx < parsed.length - 1) {
+      cursor += silenceBytes;
+    }
+  });
+
+  return encodeWavDataUrl(combined, sampleRate, numChannels, bitsPerSample);
+}
+
+let activeAudioElement: HTMLAudioElement | null = null;
+
+export function stopActiveAudio(): void {
+  if (activeAudioElement) {
+    try {
+      activeAudioElement.pause();
+      activeAudioElement.currentTime = 0;
+    } catch {
+      // Ignore cleanup errors
+    }
+    activeAudioElement = null;
+  }
+  stopNativeSpeech();
+}
+
+export function playWavDataUrl(dataUrl: string, rate = 1.0): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (typeof Audio === 'undefined') {
+      resolve();
+      return;
+    }
+    stopActiveAudio();
+    const audio = new Audio(dataUrl);
+    audio.playbackRate = rate;
+    activeAudioElement = audio;
+
+    const cleanup = () => {
+      if (activeAudioElement === audio) {
+        activeAudioElement = null;
+      }
+    };
+
+    audio.onended = () => {
+      cleanup();
+      resolve();
+    };
+    audio.onerror = () => {
+      cleanup();
+      reject(new Error('Failed to play WAV audio'));
+    };
+
+    void audio.play().catch((err) => {
+      cleanup();
+      reject(err instanceof Error ? err : new Error('Audio playback blocked'));
+    });
+  });
+}
+
 /**
  * Decodes base64 to Uint8Array using standard Web APIs (supported in browsers and Node 20+).
  */
