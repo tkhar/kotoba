@@ -1,0 +1,25 @@
+{
+  "name": "Kotoba — Daily Japanese",
+  "short_name": "Kotoba",
+  "description": "Minimalist JLPT Japanese learning app with daily reading, AI listening, word & kanji banks, station drills, and weekly grammar & writing.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#FAF8F5",
+  "theme_color": "#FAF8F5",
+  "icons": [
+    {
+      "src": "./icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "./icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any maskable"
+    }
+  ]
+}
