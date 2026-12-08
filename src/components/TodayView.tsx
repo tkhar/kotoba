@@ -31,6 +31,8 @@ interface TodayViewProps {
   preferGeminiVoice: boolean;
   lastAiSyncDate?: string;
   isSyncing: boolean;
+  retryingInBackground?: boolean;
+  hasTomorrowAiPack?: boolean;
   syncError?: string | null;
   ttsWarning?: string | null;
   readingTask?: DailyReadingTask;
@@ -58,6 +60,8 @@ export const TodayView: React.FC<TodayViewProps> = ({
   preferGeminiVoice,
   lastAiSyncDate,
   isSyncing,
+  retryingInBackground = false,
+  hasTomorrowAiPack = false,
   syncError,
   ttsWarning,
   readingTask,
@@ -76,7 +80,10 @@ export const TodayView: React.FC<TodayViewProps> = ({
 }) => {
   const currentCheckpoint =
     roadmapSummary.checkpoints[roadmapSummary.currentCheckpointIndex];
-  const needsDailySync = hasApiKey && lastAiSyncDate !== todayKey;
+  const todayHasAiPack =
+    readingTask?.source === 'ai' && listeningTask?.source === 'ai';
+  const needsDailySync =
+    hasApiKey && !todayHasAiPack && lastAiSyncDate !== todayKey;
   const grammarDoneCount = weeklyGrammar.filter((g) => g.completed).length;
 
   return (
@@ -164,13 +171,21 @@ export const TodayView: React.FC<TodayViewProps> = ({
             <div className="min-w-0">
               <p className="text-xs font-semibold truncate">
                 {isSyncing
-                  ? 'Crafting today’s Japanese pack & audio...'
+                  ? 'Auto-syncing today’s reading & audio...'
+                  : retryingInBackground
+                  ? 'Gemini is busy — retrying automatically in background'
                   : needsDailySync
-                  ? 'New day ready! Generate today’s AI reading & audio'
+                  ? 'Syncing today’s AI reading & audio...'
+                  : hasTomorrowAiPack
+                  ? 'Today synced · Tomorrow preloaded ✓'
                   : 'Today’s AI pack is synced'}
               </p>
               {syncError && (
-                <p className="text-[11px] text-red-200 mt-0.5 line-clamp-2">
+                <p
+                  className={`text-[11px] mt-0.5 line-clamp-2 ${
+                    needsDailySync ? 'text-red-200' : 'text-rose-600'
+                  }`}
+                >
                   {syncError}
                 </p>
               )}
@@ -193,7 +208,7 @@ export const TodayView: React.FC<TodayViewProps> = ({
             ) : (
               <RefreshCw className="w-3.5 h-3.5" />
             )}
-            <span>{needsDailySync ? 'Generate' : 'Refresh'}</span>
+            <span>{needsDailySync ? 'Retry' : 'Refresh'}</span>
           </button>
         </div>
       ) : (

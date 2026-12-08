@@ -28,6 +28,7 @@ import {
 import {
   getLocalDateKey,
   getLocalIsoWeekKey,
+  getNextLocalDateKey,
   getPreviousLocalDateKey,
 } from './lib/dateUtils';
 import { computeRoadmapCheckpoints, type RoadmapActionTarget } from './lib/roadmap';
@@ -61,66 +62,260 @@ export function App() {
   const [showSettings, setShowSettings] = useState(false);
 
   const [isSyncing, setIsSyncing] = useState(false);
+  const [retryingInBackground, setRetryingInBackground] = useState(false);
   const [syncError, setSyncError] = useState<string | null>(null);
   const [ttsWarning, setTtsWarning] = useState<string | null>(null);
 
-  const autoSyncedDateRef = useRef<string | null>(null);
+  const [todayKey, setTodayKey] = useState(() => getLocalDateKey());
+  const [weekKey, setWeekKey] = useState(() => getLocalIsoWeekKey());
+  const [resumeTick, setResumeTick] = useState(0);
 
-  const todayKey = getLocalDateKey();
-  const weekKey = getLocalIsoWeekKey();
+  const stateRef = useRef<AppDatabaseState | null>(null);
+  const isSyncingRef = useRef(false);
+  const autoSyncAttemptedKeyRef = useRef<string | null>(null);
+  const retryCountRef = useRef(0);
+  const retryTimerRef = useRef<number | null>(null);
+  const prefetchedTomorrowRef = useRef<string | null>(null);
 
+  // Refresh date/week keys when iOS PWA resumes from overnight suspension or network reconnects
+  useEffect(() => {
+    const syncClockAndResume = (resetRetries: boolean) => {
+      const nextDate = getLocalDateKey();
+      const nextWeek = getLocalIsoWeekKey();
+      setTodayKey((prev) => (prev !== nextDate ? nextDate : prev));
+      setWeekKey((prev) => (prev !== nextWeek ? nextWeek : prev));
+      if (resetRetries) {
+        retryCountRef.current = 0;
+        autoSyncAttemptedKeyRef.current = null;
+        setResumeTick((t) => t + 1);
+      }
+    };
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncClockAndResume(true);
+      }
+    };
+    const onOnline = () => syncClockAndResume(true);
+    const onFocus = () => syncClockAndResume(false);
+
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('focus', onFocus);
+    const intervalId = window.setInterval(() => syncClockAndResume(false), 60_000);
+
+    return () => {
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('focus', onFocus);
+      window.clearInterval(intervalId);
+    };
+  }, []);
+
+  // Load initial IndexedDB state once on mount
   useEffect(() => {
     void loadAppState().then((loaded) => {
       const knownKanjiSet = new Set(
         loaded.kanji.filter((k) => k.status === 'known').map((k) => k.char)
       );
+      const usedReadingTitles = Object.values(loaded.dailyReadings).map((r) => r.title);
+      const usedListeningTitles = Object.values(loaded.dailyListenings).map(
+        (l) => l.title
+      );
+
       const nextReadings = { ...loaded.dailyReadings };
       const nextListenings = { ...loaded.dailyListenings };
       const nextWritings = { ...loaded.weeklyWritings };
 
       if (!nextReadings[todayKey]) {
-        nextReadings[todayKey] = createStarterDailyReading(todayKey, knownKanjiSet);
+        nextReadings[todayKey] = createStarterDailyReading(
+          todayKey,
+          knownKanjiSet,
+          usedReadingTitles
+        );
       }
       if (!nextListenings[todayKey]) {
-        nextListenings[todayKey] = createStarterDailyListening(todayKey);
+        nextListenings[todayKey] = createStarterDailyListening(
+          todayKey,
+          usedListeningTitles
+        );
       }
       if (!nextWritings[weekKey]) {
         nextWritings[weekKey] = createStarterWeeklyWriting(weekKey);
       }
 
-      setState({
+      const hydrated: AppDatabaseState = {
         ...loaded,
         dailyReadings: nextReadings,
         dailyListenings: nextListenings,
         weeklyWritings: nextWritings,
-      });
+      };
+      stateRef.current = hydrated;
+      setState(hydrated);
     });
-  }, [todayKey, weekKey]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   const updateState = (updater: (prev: AppDatabaseState) => AppDatabaseState) => {
     setState((prev) => {
       if (!prev) return prev;
       const next = updater(prev);
+      stateRef.current = next;
       void saveAppState(next);
       return next;
     });
   };
 
-  // Optional automatic daily AI pack sync once per new day when an API key is saved
+  // Ensure a fresh rotating fallback Reading/Listening/Writing exists whenever midnight/week rolls over
+  useEffect(() => {
+    if (!state) return;
+    const needsReading = !state.dailyReadings[todayKey];
+    const needsListening = !state.dailyListenings[todayKey];
+    const needsWriting = !state.weeklyWritings[weekKey];
+    if (!needsReading && !needsListening && !needsWriting) return;
+
+    retryCountRef.current = 0;
+    autoSyncAttemptedKeyRef.current = null;
+
+    updateState((prev) => {
+      const knownKanjiSet = new Set(
+        prev.kanji.filter((k) => k.status === 'known').map((k) => k.char)
+      );
+      const usedReadingTitles = Object.values(prev.dailyReadings).map((r) => r.title);
+      const usedListeningTitles = Object.values(prev.dailyListenings).map(
+        (l) => l.title
+      );
+      return {
+        ...prev,
+        dailyReadings: prev.dailyReadings[todayKey]
+          ? prev.dailyReadings
+          : {
+              ...prev.dailyReadings,
+              [todayKey]: createStarterDailyReading(
+                todayKey,
+                knownKanjiSet,
+                usedReadingTitles
+              ),
+            },
+        dailyListenings: prev.dailyListenings[todayKey]
+          ? prev.dailyListenings
+          : {
+              ...prev.dailyListenings,
+              [todayKey]: createStarterDailyListening(todayKey, usedListeningTitles),
+            },
+        weeklyWritings: prev.weeklyWritings[weekKey]
+          ? prev.weeklyWritings
+          : {
+              ...prev.weeklyWritings,
+              [weekKey]: createStarterWeeklyWriting(weekKey),
+            },
+      };
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [todayKey, weekKey, Boolean(state)]);
+
+  // Automatic background daily AI sync + retry backoff on busy errors
   useEffect(() => {
     if (!state || !state.onboardingCompleted) return;
     const hasKey = Boolean(state.settings.geminiApiKey.trim());
-    if (
-      hasKey &&
-      state.lastAiSyncDate !== todayKey &&
-      autoSyncedDateRef.current !== todayKey &&
-      !isSyncing
-    ) {
-      autoSyncedDateRef.current = todayKey;
-      void handleSyncDailyAi(false);
+    if (!hasKey) return;
+
+    const todayReading = state.dailyReadings[todayKey];
+    const todayListening = state.dailyListenings[todayKey];
+    const todayAlreadyAi =
+      todayReading?.source === 'ai' && todayListening?.source === 'ai';
+    const needsSync =
+      (!todayAlreadyAi && state.lastAiSyncDate !== todayKey) ||
+      state.lastWeeklySyncWeek !== weekKey;
+
+    if (!needsSync) {
+      setRetryingInBackground(false);
+      return;
+    }
+
+    const attemptKey = `${todayKey}:${weekKey}:${resumeTick}`;
+    if (autoSyncAttemptedKeyRef.current !== attemptKey && !isSyncingRef.current) {
+      autoSyncAttemptedKeyRef.current = attemptKey;
+      void handleSyncDailyAi(false, { isBackgroundAuto: true });
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [state?.onboardingCompleted, state?.settings.geminiApiKey, state?.lastAiSyncDate, todayKey]);
+  }, [
+    state?.onboardingCompleted,
+    state?.settings.geminiApiKey,
+    state?.lastAiSyncDate,
+    state?.lastWeeklySyncWeek,
+    todayKey,
+    weekKey,
+    resumeTick,
+  ]);
+
+  // Silent idle pre-fetch of tomorrow's AI reading & multi-speaker listening
+  useEffect(() => {
+    if (!state || !state.onboardingCompleted) return;
+    const hasKey = Boolean(state.settings.geminiApiKey.trim());
+    if (!hasKey || isSyncing) return;
+
+    const todayReading = state.dailyReadings[todayKey];
+    const todayListening = state.dailyListenings[todayKey];
+    const todayReady =
+      todayReading?.source === 'ai' && todayListening?.source === 'ai';
+    if (!todayReady) return;
+
+    const tomorrowKey = getNextLocalDateKey(todayKey);
+    const tomorrowReady =
+      state.dailyReadings[tomorrowKey]?.source === 'ai' &&
+      state.dailyListenings[tomorrowKey]?.source === 'ai';
+    if (tomorrowReady || prefetchedTomorrowRef.current === tomorrowKey) return;
+
+    const timer = window.setTimeout(() => {
+      const latest = stateRef.current;
+      if (!latest || isSyncingRef.current) return;
+      prefetchedTomorrowRef.current = tomorrowKey;
+      void generateDailyAiPack(latest, {
+        prefetchForTomorrow: true,
+        dateKey: tomorrowKey,
+        weekKey,
+      })
+        .then((res) => {
+          updateState((prev) => ({
+            ...prev,
+            dailyReadings: res.updatedState.dailyReadings[tomorrowKey]
+              ? {
+                  ...prev.dailyReadings,
+                  [tomorrowKey]: res.updatedState.dailyReadings[tomorrowKey],
+                }
+              : prev.dailyReadings,
+            dailyListenings: res.updatedState.dailyListenings[tomorrowKey]
+              ? {
+                  ...prev.dailyListenings,
+                  [tomorrowKey]: res.updatedState.dailyListenings[tomorrowKey],
+                }
+              : prev.dailyListenings,
+          }));
+        })
+        .catch(() => {
+          // Quiet background pre-fetch: retry on next session if busy/offline
+        });
+    }, 5000);
+
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    state?.onboardingCompleted,
+    state?.settings.geminiApiKey,
+    state?.dailyReadings[todayKey]?.source,
+    state?.dailyListenings[todayKey]?.source,
+    todayKey,
+    isSyncing,
+  ]);
+
+  useEffect(() => {
+    return () => {
+      if (retryTimerRef.current !== null) {
+        window.clearTimeout(retryTimerRef.current);
+      }
+    };
+  }, []);
 
   const progress = useMemo(() => {
     if (!state) return null;
@@ -189,14 +384,28 @@ export function App() {
 
   const handleSyncDailyAi = async (
     forceNew = false,
-    extra?: { replenishOnly?: boolean; forceWeekly?: boolean }
+    extra?: {
+      replenishOnly?: boolean;
+      forceWeekly?: boolean;
+      isBackgroundAuto?: boolean;
+    }
   ) => {
-    if (!state || isSyncing) return;
+    const snapshot = stateRef.current ?? state;
+    if (!snapshot || isSyncingRef.current) return;
+
+    if (retryTimerRef.current !== null) {
+      window.clearTimeout(retryTimerRef.current);
+      retryTimerRef.current = null;
+    }
+
+    isSyncingRef.current = true;
     setIsSyncing(true);
+    setRetryingInBackground(false);
     setSyncError(null);
     setTtsWarning(null);
+
     try {
-      const res = await generateDailyAiPack(state, {
+      const res = await generateDailyAiPack(snapshot, {
         forceNew,
         replenishOnly: extra?.replenishOnly,
         forceWeekly: extra?.forceWeekly,
@@ -206,10 +415,89 @@ export function App() {
       if (res.ttsWarning) {
         setTtsWarning(res.ttsWarning);
       }
-      updateState(() => res.updatedState);
+      retryCountRef.current = 0;
+
+      // Merge into latest state so concurrent user actions (flashcards/quiz/writing) are preserved
+      updateState((prev) => {
+        const existingWordIds = new Set(prev.words.map((w) => w.id));
+        const newWords = res.updatedState.words.filter(
+          (w) => !existingWordIds.has(w.id)
+        );
+        const existingKanjiIds = new Set(prev.kanji.map((k) => k.id));
+        const newKanji = res.updatedState.kanji.filter(
+          (k) => !existingKanjiIds.has(k.id)
+        );
+        const existingNameIds = new Set(prev.nameDrills.map((n) => n.id));
+        const newNames = res.updatedState.nameDrills.filter(
+          (n) => !existingNameIds.has(n.id)
+        );
+        const existingGramIds = new Set(prev.grammar.map((g) => g.id));
+        const newGrammar = res.updatedState.grammar.filter(
+          (g) => !existingGramIds.has(g.id)
+        );
+
+        const nextReadings = { ...prev.dailyReadings };
+        if (
+          res.updatedState.dailyReadings[todayKey] &&
+          (!prev.dailyReadings[todayKey]?.completed || forceNew)
+        ) {
+          nextReadings[todayKey] = res.updatedState.dailyReadings[todayKey];
+        }
+
+        const nextListenings = { ...prev.dailyListenings };
+        if (
+          res.updatedState.dailyListenings[todayKey] &&
+          (!prev.dailyListenings[todayKey]?.completed || forceNew)
+        ) {
+          nextListenings[todayKey] = res.updatedState.dailyListenings[todayKey];
+        }
+
+        const nextWritings = { ...prev.weeklyWritings };
+        if (
+          res.updatedState.weeklyWritings[weekKey] &&
+          !prev.weeklyWritings[weekKey]?.submissionText &&
+          (res.updatedState.weeklyWritings[weekKey].source === 'ai' || forceNew)
+        ) {
+          nextWritings[weekKey] = res.updatedState.weeklyWritings[weekKey];
+        }
+
+        return {
+          ...prev,
+          lastAiSyncDate: res.updatedState.lastAiSyncDate ?? prev.lastAiSyncDate,
+          lastWeeklySyncWeek:
+            res.updatedState.lastWeeklySyncWeek ?? prev.lastWeeklySyncWeek,
+          words: [...newWords, ...prev.words],
+          kanji: [...newKanji, ...prev.kanji],
+          nameDrills: [...newNames, ...prev.nameDrills],
+          grammar: [...newGrammar, ...prev.grammar],
+          dailyReadings: nextReadings,
+          dailyListenings: nextListenings,
+          weeklyWritings: nextWritings,
+          settings: {
+            ...prev.settings,
+            textModel: res.updatedState.settings.textModel,
+          },
+        };
+      });
     } catch (err) {
-      setSyncError(err instanceof Error ? err.message : 'AI generation failed.');
+      const message = err instanceof Error ? err.message : 'AI generation failed.';
+      setSyncError(message);
+
+      // Schedule automatic background retry on busy/network errors (up to 3 retries)
+      const isAuthFailure = /api key.*rejected|enter your gemini api key/i.test(message);
+      if (!isAuthFailure && !extra?.replenishOnly && retryCountRef.current < 3) {
+        const delayMs = [20_000, 60_000, 180_000][retryCountRef.current] ?? 180_000;
+        retryCountRef.current += 1;
+        setRetryingInBackground(true);
+        retryTimerRef.current = window.setTimeout(() => {
+          void handleSyncDailyAi(forceNew, {
+            ...extra,
+            isBackgroundAuto: true,
+          });
+        }, delayMs);
+      }
     } finally {
+      isSyncingRef.current = false;
       setIsSyncing(false);
     }
   };
@@ -477,6 +765,10 @@ export function App() {
 
   const readingTask = state.dailyReadings[todayKey];
   const listeningTask = state.dailyListenings[todayKey];
+  const tomorrowKey = getNextLocalDateKey(todayKey);
+  const hasTomorrowAiPack =
+    state.dailyReadings[tomorrowKey]?.source === 'ai' &&
+    state.dailyListenings[tomorrowKey]?.source === 'ai';
   const weeklyWriting = state.weeklyWritings[weekKey];
   const pastWritings = Object.values(state.weeklyWritings).filter(
     (w) => w.weekKey !== weekKey
@@ -621,6 +913,8 @@ export function App() {
             preferGeminiVoice={preferGeminiVoice}
             lastAiSyncDate={state.lastAiSyncDate}
             isSyncing={isSyncing}
+            retryingInBackground={retryingInBackground}
+            hasTomorrowAiPack={hasTomorrowAiPack}
             syncError={syncError}
             ttsWarning={ttsWarning}
             readingTask={readingTask}

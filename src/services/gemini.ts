@@ -53,11 +53,22 @@ const TTS_FALLBACK_PRESETS = [DEFAULT_TTS_MODEL, 'gemini-3.8-flash-lite-tts'];
 
 const rejectedModels = new Set<string>();
 const workingModelCache: Partial<Record<'text' | 'tts', string>> = {};
+let busyRetryDelayMs = 800;
+
+export function setGeminiRetryDelayMs(ms: number): void {
+  busyRetryDelayMs = Math.max(0, ms);
+}
 
 export function resetGeminiModelCaches(): void {
   rejectedModels.clear();
   delete workingModelCache.text;
   delete workingModelCache.tts;
+  busyRetryDelayMs = 800;
+}
+
+function sleep(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 export function normalizeModelId(model: string): string {
@@ -126,6 +137,19 @@ function isModelDeprecationError(status: number, message: string): boolean {
   return (
     (status === 400 || status === 404) &&
     /no longer available|not found|not supported|deprecated|retired/i.test(message)
+  );
+}
+
+function isTransientBusyError(status: number, message: string): boolean {
+  return (
+    status === 429 ||
+    status === 500 ||
+    status === 502 ||
+    status === 503 ||
+    status === 504 ||
+    /high demand|overloaded|busy|unavailable|resource exhausted|try again/i.test(
+      message
+    )
   );
 }
 
@@ -223,16 +247,33 @@ async function callGeminiEndpoint(
   let lastError: Error | null = null;
   let needsDiscovery = tryOrder.length === 0;
 
-  // Phase 1: Try initial candidate (if valid/not retired)
+  // Phase 1: Try initial candidate (with 1 quick retry if transiently busy)
   for (const candidate of tryOrder) {
     tried.add(candidate);
-    const { res, payload } = await postGenerateContent(cleanKey, candidate, body);
+    let { res, payload } = await postGenerateContent(cleanKey, candidate, body);
     if (res.ok) {
       workingModelCache[kind] = candidate;
       return { payload, usedModel: candidate };
     }
 
-    const detail = payload.error?.message || `HTTP ${res.status}`;
+    let detail = payload.error?.message || `HTTP ${res.status}`;
+    if (isTransientBusyError(res.status, detail)) {
+      await sleep(busyRetryDelayMs);
+      const retryAttempt = await postGenerateContent(cleanKey, candidate, body);
+      res = retryAttempt.res;
+      payload = retryAttempt.payload;
+      if (res.ok) {
+        workingModelCache[kind] = candidate;
+        return { payload, usedModel: candidate };
+      }
+      detail = payload.error?.message || `HTTP ${res.status}`;
+      if (isTransientBusyError(res.status, detail)) {
+        needsDiscovery = true;
+        lastError = new Error(`Gemini model busy (${candidate}): ${detail}`);
+        break;
+      }
+    }
+
     if (isModelDeprecationError(res.status, detail)) {
       rejectedModels.add(candidate);
       needsDiscovery = true;
@@ -243,13 +284,10 @@ async function callGeminiEndpoint(
     if (res.status === 400 || res.status === 401 || res.status === 403) {
       throw new Error(`API key or model request rejected: ${detail}`);
     }
-    if (res.status === 429) {
-      throw new Error(`Rate limit or quota reached: ${detail}`);
-    }
     throw new Error(`Gemini API error: ${detail}`);
   }
 
-  // Phase 2: Self-healing fallback via live model discovery
+  // Phase 2: Self-healing fallback via live model discovery (for retired or busy models)
   if (needsDiscovery) {
     let discoveredCandidates: string[] = [];
     try {
@@ -270,7 +308,7 @@ async function callGeminiEndpoint(
       return arr.indexOf(id) === idx;
     });
 
-    for (const fallbackModel of fallbacks.slice(0, 3)) {
+    for (const fallbackModel of fallbacks.slice(0, 4)) {
       tried.add(fallbackModel);
       const { res, payload } = await postGenerateContent(cleanKey, fallbackModel, body);
       if (res.ok) {
@@ -284,12 +322,13 @@ async function callGeminiEndpoint(
         lastError = new Error(`API key or model request rejected: ${detail}`);
         continue;
       }
+      if (isTransientBusyError(res.status, detail)) {
+        lastError = new Error(`Gemini models busy: ${detail}`);
+        continue;
+      }
 
       if (res.status === 400 || res.status === 401 || res.status === 403) {
         throw new Error(`API key or model request rejected: ${detail}`);
-      }
-      if (res.status === 429) {
-        throw new Error(`Rate limit or quota reached: ${detail}`);
       }
       throw new Error(`Gemini API error: ${detail}`);
     }
@@ -669,6 +708,7 @@ export async function generateDailyAiPack(
     forceNew?: boolean;
     replenishOnly?: boolean;
     forceWeekly?: boolean;
+    prefetchForTomorrow?: boolean;
     dateKey?: string;
     weekKey?: string;
   }
@@ -680,6 +720,7 @@ export async function generateDailyAiPack(
 
   const dateKey = options?.dateKey ?? getLocalDateKey();
   const weekKey = options?.weekKey ?? getLocalIsoWeekKey();
+  const isPrefetch = Boolean(options?.prefetchForTomorrow);
   const knownKanjiSet = new Set(
     state.kanji.filter((k) => k.status === 'known').map((k) => k.char)
   );
@@ -697,17 +738,26 @@ export async function generateDailyAiPack(
   const remainingKanjiSupply = state.kanji.filter((k) => k.status !== 'known').length;
 
   const needReplenish =
-    Boolean(options?.replenishOnly) ||
-    remainingWordSupply < 15 ||
-    remainingKanjiSupply < 12;
+    !isPrefetch &&
+    (Boolean(options?.replenishOnly) ||
+      remainingWordSupply < 15 ||
+      remainingKanjiSupply < 12);
 
   const needWeekly =
-    Boolean(options?.forceWeekly) ||
-    (state.lastWeeklySyncWeek !== weekKey && !options?.replenishOnly);
+    !isPrefetch &&
+    (Boolean(options?.forceWeekly) ||
+      (state.lastWeeklySyncWeek !== weekKey && !options?.replenishOnly));
 
   const recentGrammar = state.grammar
     .slice(0, 6)
     .map((g) => `${g.pattern} (${g.meaning})`);
+
+  const avoidReadingTitles = Object.values(state.dailyReadings)
+    .slice(-8)
+    .map((r) => r.title);
+  const avoidListeningTitles = Object.values(state.dailyListenings)
+    .slice(-8)
+    .map((l) => l.title);
 
   const prompt = `You are a meticulous Japanese language tutor designing personalized daily content for a learner at JLPT ${state.activeJlpt}.
 
@@ -719,6 +769,7 @@ STRICT CONSTRAINTS:
 4. Existing words to avoid duplicating: ${Array.from(existingWordForms).slice(0, 80).join(', ')}
 5. Existing kanji to avoid duplicating: ${Array.from(existingKanjiChars).join(', ')}
 6. Existing station/person names to avoid duplicating: ${Array.from(existingNames).join(', ')}
+7. Create fresh scenarios for date ${dateKey}. Avoid repeating these recent titles/themes: ${[...avoidReadingTitles, ...avoidListeningTitles].join(' | ')}
 
 Produce a single JSON object with these keys:
 ${
@@ -901,7 +952,11 @@ Return ONLY valid JSON.`;
     updatedWritings[weekKey] = ww;
   }
 
-  if (data.reading && !options?.replenishOnly) {
+  if (
+    data.reading &&
+    !options?.replenishOnly &&
+    (!state.dailyReadings[dateKey]?.completed || options?.forceNew)
+  ) {
     const sanitizedTokens = sanitizeTokensWithKnownKanji(
       data.reading.tokens ?? [],
       knownKanjiSet
@@ -926,7 +981,11 @@ Return ONLY valid JSON.`;
   }
 
   let ttsWarning: string | undefined;
-  if (data.listening && !options?.replenishOnly) {
+  if (
+    data.listening &&
+    !options?.replenishOnly &&
+    (!state.dailyListenings[dateKey]?.completed || options?.forceNew)
+  ) {
     let audioWavDataUrl: string | undefined;
     let speakerVoices: Record<string, string> | undefined;
     let audioSource: 'gemini-tts' | 'ios-speech' = 'ios-speech';
@@ -971,9 +1030,14 @@ Return ONLY valid JSON.`;
     updatedListenings[dateKey] = listeningTask;
   }
 
+  const modelWasRetired =
+    RETIRED_GEMINI_MODELS.has(normalizeModelId(textModel)) ||
+    rejectedModels.has(normalizeModelId(textModel));
+
   const updatedState: AppDatabaseState = {
     ...state,
-    lastAiSyncDate: options?.replenishOnly ? state.lastAiSyncDate : dateKey,
+    lastAiSyncDate:
+      options?.replenishOnly || isPrefetch ? state.lastAiSyncDate : dateKey,
     lastWeeklySyncWeek: needWeekly ? weekKey : state.lastWeeklySyncWeek,
     words: updatedWords,
     kanji: updatedKanji,
@@ -983,7 +1047,7 @@ Return ONLY valid JSON.`;
     dailyListenings: updatedListenings,
     weeklyWritings: updatedWritings,
     settings:
-      usedModel && usedModel !== state.settings.textModel
+      modelWasRetired && usedModel && usedModel !== state.settings.textModel
         ? { ...state.settings, textModel: usedModel }
         : state.settings,
   };

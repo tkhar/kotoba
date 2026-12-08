@@ -12,6 +12,13 @@ export function getPreviousLocalDateKey(dateKey: string): string {
   return getLocalDateKey(dt);
 }
 
+export function getNextLocalDateKey(dateKey: string): string {
+  const [y, m, d] = dateKey.split('-').map(Number);
+  const dt = new Date(y, m - 1, d);
+  dt.setDate(dt.getDate() + 1);
+  return getLocalDateKey(dt);
+}
+
 /**
  * Returns ISO week key in local timezone, e.g. `2026-W49`.
  */
